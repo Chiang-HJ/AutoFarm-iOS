@@ -15,7 +15,6 @@ public struct PreFlightPlantingSheet: View {
     @State private var selectedDurationHours: Double = 23.0
     @State private var isHiddenCountdown: Bool = false
     @State private var optionalRemark: String = ""
-    @State private var isCustomDuration: Bool = false
     @State private var customHoursText: String = "23"
 
     // 觀測站登入表單狀態
@@ -172,39 +171,12 @@ public struct PreFlightPlantingSheet: View {
                                 .foregroundColor(.blue)
                         }
 
-                        // 倒數時長選擇
-                        Picker("開花倒數時長", selection: $selectedDurationHours) {
-                            Text("23 小時 (一般平日)").tag(23.0)
-                            Text("3 小時 (社群日)").tag(3.0)
-                            Text("6 小時 (社群週)").tag(6.0)
-                            Text("自訂時長").tag(-1.0)
-                        }
-                        .pickerStyle(.menu)
-                        .onChange(of: selectedDurationHours) { val in
-                            isCustomDuration = (val == -1.0)
-                        }
-
-                        if isCustomDuration {
-                            HStack {
-                                Text("自訂小時數")
-                                Spacer()
-                                TextField("例如 12.5", text: $customHoursText)
-                                    .keyboardType(.decimalPad)
-                                    .multilineTextAlignment(.trailing)
-                                Text("小時")
-                            }
-                        }
-
-                        // 隱藏倒數開關
-                        Toggle(isOn: $isHiddenCountdown) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("隱藏倒數計時")
-                                    .font(.system(size: 14))
-                                Text("開啟後於前段時間內在公眾地圖隱藏倒數")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
+                        // 倒數時長與隱藏倒數設定 (與地圖端共用記憶)
+                        StationCountdownConfigRows(
+                            selectedDurationHours: $selectedDurationHours,
+                            customHoursText: $customHoursText,
+                            isHiddenCountdown: $isHiddenCountdown
+                        )
 
                         // 備註輸入
                         HStack {
@@ -274,6 +246,11 @@ public struct PreFlightPlantingSheet: View {
     }
 
     private func setupInitialData() {
+        let pref = StationCountdownPreference.load()
+        self.selectedDurationHours = pref.durationPreset
+        self.customHoursText = pref.customHoursText
+        self.isHiddenCountdown = pref.isHiddenCountdown
+
         // 自動帶入種花者名稱
         if !station.stationDisplayName.isEmpty {
             self.planterNickname = station.stationDisplayName
@@ -318,9 +295,18 @@ public struct PreFlightPlantingSheet: View {
             return
         }
 
+        guard let duration = StationCountdownPreference.resolveDurationHours(preset: selectedDurationHours, customText: customHoursText) else {
+            occupyError = "請輸入有效的自訂小時數 (須大於 0)"
+            return
+        }
+        StationCountdownPreference.save(
+            durationPreset: selectedDurationHours,
+            customHoursText: customHoursText,
+            isHiddenCountdown: isHiddenCountdown
+        )
+
         let target = station.allPoints.first(where: { $0.index == selectedPointIndex })
         let pName = target?.name ?? "花田 #\(selectedPointIndex)"
-        let duration: Double = isCustomDuration ? (Double(customHoursText) ?? 23.0) : selectedDurationHours
 
         isSubmittingOccupy = true
         occupyError = nil

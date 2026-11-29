@@ -34,8 +34,9 @@ public struct RouteProgress: Codable, Identifiable {
             let tot = routePoints[safeIdx].totalFruits ?? max(baseCount, 1)
             return (min(max(frIdx, 1), max(tot, 1)), max(tot, 1))
         } else if executionMode == 0, let bp = basePoints, !bp.isEmpty {
-            let cur = safeIdx < bp.count ? (safeIdx + 1) : 1
-            return (cur, bp.count)
+            if routePoints.count <= 1 { return (1, bp.count) }
+            let dispIdx = (safeIdx - 1 + bp.count) % bp.count
+            return (dispIdx + 1, bp.count)
         }
         return (safeIdx + 1, max(routePoints.count, 1))
     }

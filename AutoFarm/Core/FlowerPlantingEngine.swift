@@ -89,6 +89,35 @@ public struct MultiFlowerSettings: Codable, Equatable {
             )
         )
     }
+
+    /// 持久化寫入雙圈種花參數並立即同步至全域 Session
+    public static func save(_ settings: MultiFlowerSettings) {
+        let ud = UserDefaults.standard
+        ud.set(settings.flowerTeleport, forKey: "cfg_flowerTeleport")
+        ud.set(settings.circle1.radius, forKey: "cfg_circle1Radius")
+        ud.set(settings.circle1.loops, forKey: "cfg_circle1Loops")
+        ud.set(settings.circle1.waitBeforeSec, forKey: "cfg_circle1WaitBefore")
+        ud.set(settings.circle1.waitAfterSec, forKey: "cfg_circle1WaitAfter")
+        ud.set(settings.enableCircle2, forKey: "cfg_enableCircle2")
+        ud.set(settings.circle2.radius, forKey: "cfg_circle2Radius")
+        ud.set(settings.circle2.loops, forKey: "cfg_circle2Loops")
+        ud.set(settings.circle2.waitBeforeSec, forKey: "cfg_circle2WaitBefore")
+        ud.set(settings.circle2.waitAfterSec, forKey: "cfg_circle2WaitAfter")
+        ud.set(settings.flowerJitter, forKey: "cfg_flowerJitter")
+        ud.set(settings.flowerAlternate, forKey: "cfg_flowerAlternate")
+        AutoFarmSession.shared.flowerSettings = settings
+    }
+
+    /// 精簡參數摘要字串，供地圖快速卡位展開標題預覽
+    public var shortSummary: String {
+        let moveText = flowerTeleport ? "瞬移" : "步行"
+        let c1 = "\(Int(circle1.radius))m/\(String(format: "%.1f", circle1.loops))圈"
+        if enableCircle2 {
+            let c2 = "\(Int(circle2.radius))m/\(String(format: "%.1f", circle2.loops))圈"
+            return "\(c1) + \(c2)・\(moveText)"
+        }
+        return "單圈 \(c1)・\(moveText)"
+    }
 }
 
 public final class FlowerPlantingEngine {

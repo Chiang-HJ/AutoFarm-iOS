@@ -11,6 +11,11 @@ public struct StationQuickSlotSheet: View {
 
     @State private var inputNickname: String = ""
     @State private var inputRemark: String = ""
+    @State private var selectedDurationHours: Double = 23.0
+    @State private var customHoursText: String = "23"
+    @State private var isHiddenCountdown: Bool = false
+    @State private var flowerSettings: MultiFlowerSettings = MultiFlowerSettings.loadSaved()
+    @State private var isFlowerParamsExpanded: Bool = false
     @State private var selectedRouteName: String = ""
     @State private var isSubmittingSlot: Bool = false
 
@@ -61,6 +66,13 @@ public struct StationQuickSlotSheet: View {
                             .multilineTextAlignment(.trailing)
                     }
 
+                    // 倒數時長（23h/3h/6h/自訂）與隱藏倒數開關（與資料庫端一致並自動記憶）
+                    StationCountdownConfigRows(
+                        selectedDurationHours: $selectedDurationHours,
+                        customHoursText: $customHoursText,
+                        isHiddenCountdown: $isHiddenCountdown
+                    )
+
                     HStack {
                         Text("自訂備註")
                         TextField("如：預計下午開花 (選填)", text: $inputRemark)
@@ -68,7 +80,7 @@ public struct StationQuickSlotSheet: View {
                     }
                 }
 
-                Section(header: Text("推薦巡航路線")) {
+                Section(header: Text("推薦巡航路線（固定繞圈種花）")) {
                     HStack {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(selectedRouteName.isEmpty ? "尚未匹配到路線" : selectedRouteName)
@@ -128,6 +140,33 @@ public struct StationQuickSlotSheet: View {
                             .cornerRadius(6)
                         }
                     }
+
+                    Button(action: {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            isFlowerParamsExpanded.toggle()
+                        }
+                    }) {
+                        HStack {
+                            Image(systemName: "slider.horizontal.3")
+                                .foregroundColor(.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("繞圈種花參數設定")
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundColor(.primary)
+                                Text(flowerSettings.shortSummary)
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: isFlowerParamsExpanded ? "chevron.up" : "chevron.down")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(.secondary)
+                        }
+                    }
+                }
+
+                if isFlowerParamsExpanded {
+                    FlowerPlantingParamsSections(settings: $flowerSettings)
                 }
 
                 Section {
@@ -173,14 +212,36 @@ public struct StationQuickSlotSheet: View {
                         }
                     }
                     .disabled(isSubmittingSlot)
+
+                    // 4. 僅本地種花 (不卡位)
+                    if !selectedRouteName.isEmpty {
+                        Button(action: startLocalFlowerOnly) {
+                            HStack {
+                                Image(systemName: "play.circle")
+                                    .foregroundColor(.blue)
+                                Text("僅本地種花 (不連動觀測站)")
+                                    .foregroundColor(.blue)
+                            }
+                        }
+                        .disabled(isSubmittingSlot)
+                    }
                 }
             }
             .navigationTitle(point.name)
             .navigationBarItems(trailing: Button("關閉") { closeSheet() })
+            .onChange(of: flowerSettings) { newSettings in
+                MultiFlowerSettings.save(newSettings)
+            }
             .onAppear {
                 let name = station.stationDisplayName
                 self.inputNickname = !name.isEmpty ? name : station.stationEmail
                 self.inputRemark = ""
+                let prefCountdown = StationCountdownPreference.load()
+                self.selectedDurationHours = prefCountdown.durationPreset
+                self.customHoursText = prefCountdown.customHoursText
+                self.isHiddenCountdown = prefCountdown.isHiddenCountdown
+                self.flowerSettings = MultiFlowerSettings.loadSaved()
+
                 let matches = station.findMatchingRoutes(for: point, purpose: .plant)
                 let pref = station.getPreferredRouteName(for: point.name, purpose: .plant)
                 let best = matches.first(where: { $0.route.name == pref }) ?? matches.first
@@ -194,17 +255,53 @@ public struct StationQuickSlotSheet: View {
         dismiss()
     }
 
-    private func submitSlotting(startCruise: Bool) {
-        guard !inputNickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            session.showToast("請輸入卡位暱稱")
+    private func startLocalFlowerOnly() {
+        MultiFlowerSettings.save(flowerSettings)
+        guard !selectedRouteName.isEmpty,
+              let chosenRoute = SavedDatabaseStore.shared.savedRoutes.first(where: { $0.name == selectedRouteName }) else {
+            session.showToast("尚未選擇有效的推薦路線", isError: true)
             return
         }
+        station.setPreferredRouteName(chosenRoute.name, for: point.name, purpose: .plant)
+        session.startFlowerRoute(
+            name: chosenRoute.name,
+            basePoints: chosenRoute.nodes,
+            loops: 0,
+            settings: flowerSettings
+        )
+        SavedDatabaseStore.shared.useRoute(name: chosenRoute.name)
+        closeSheet()
+    }
+
+    private func submitSlotting(startCruise: Bool) {
+        guard !inputNickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            session.showToast("請輸入卡位暱稱", isError: true)
+            return
+        }
+        guard let duration = StationCountdownPreference.resolveDurationHours(preset: selectedDurationHours, customText: customHoursText) else {
+            session.showToast("請輸入有效的自訂小時數 (須大於 0)", isError: true)
+            return
+        }
+
+        StationCountdownPreference.save(
+            durationPreset: selectedDurationHours,
+            customHoursText: customHoursText,
+            isHiddenCountdown: isHiddenCountdown
+        )
+        MultiFlowerSettings.save(flowerSettings)
 
         isSubmittingSlot = true
         let nickname = inputNickname.trimmingCharacters(in: .whitespacesAndNewlines)
         let remark = inputRemark.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        station.occupySpot(pointIndex: point.index, pointName: point.name, planterNickname: nickname, durationHours: 23.0, isHidden: false, remark: remark) { success, msg in
+        station.occupySpot(
+            pointIndex: point.index,
+            pointName: point.name,
+            planterNickname: nickname,
+            durationHours: duration,
+            isHidden: isHiddenCountdown,
+            remark: remark
+        ) { success, msg in
             isSubmittingSlot = false
             if success {
                 session.showToast("已成功卡位【\(point.name)】！")
@@ -213,13 +310,12 @@ public struct StationQuickSlotSheet: View {
                     if !self.selectedRouteName.isEmpty,
                        let chosenRoute = SavedDatabaseStore.shared.savedRoutes.first(where: { $0.name == self.selectedRouteName }) {
                         self.station.setPreferredRouteName(chosenRoute.name, for: point.name, purpose: .plant)
-                        let savedSettings = MultiFlowerSettings.loadSaved()
-                        // 以繞圈種花模式開跑 (executionMode = 1)
+                        // 固定以繞圈種花模式開跑 (executionMode = 1)
                         self.session.startFlowerRoute(
                             name: chosenRoute.name,
                             basePoints: chosenRoute.nodes,
                             loops: 0,
-                            settings: savedSettings
+                            settings: self.flowerSettings
                         )
                         SavedDatabaseStore.shared.useRoute(name: chosenRoute.name)
                         self.session.showToast("已卡位並啟動【\(chosenRoute.name)】繞圈種花巡航！")
@@ -237,7 +333,7 @@ public struct StationQuickSlotSheet: View {
                     closeSheet()
                 }
             } else {
-                session.showToast("卡位失敗：\(msg)")
+                session.showToast("卡位失敗：\(msg)", isError: true)
             }
         }
     }

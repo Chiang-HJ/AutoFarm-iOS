@@ -112,9 +112,11 @@ public final class AutoFarmSession: ObservableObject {
             if let fruitIdx = routePoints[currentRouteIndex].fruitIndex, fruitIdx > 0 {
                 return min(max(fruitIdx - 1, 0), maxDisp)
             }
-        } else if executionMode == 0, !originalBasePoints.isEmpty {
-            // 直線閉合路線僅在尾端多 1 個返回起點節點，直接對映索引，避免整數比例計算在 index 1 捨去為 0
-            return currentRouteIndex < originalBasePoints.count ? currentRouteIndex : 0
+        } else if executionMode == 0 {
+            // 直線模式：角色站在起點並朝向 nextTarget 前進，因此顯示上一段起點索引 (target - 1)
+            let dispCount = max(displayWaypoints.count, 1)
+            if routePoints.count <= 1 { return 0 }
+            return (currentRouteIndex - 1 + dispCount) % dispCount
         }
         if !originalBasePoints.isEmpty && routePoints.count > originalBasePoints.count {
             let ratio = Double(currentRouteIndex) / Double(routePoints.count)
@@ -305,8 +307,9 @@ public final class AutoFarmSession: ObservableObject {
         guard !basePoints.isEmpty else { return }
         let preparedNodes = LinearPatrolEngine.prepareRouteNodes(basePoints: basePoints, mode: mode)
         guard !preparedNodes.isEmpty else { return }
-        let validIndex = min(max(startIndex, 0), preparedNodes.count - 1)
-        let firstCoord = (preparedNodes[validIndex].lat, preparedNodes[validIndex].lng)
+        let validStart = min(max(startIndex, 0), max(basePoints.count - 1, 0))
+        let firstCoord = (preparedNodes[validStart].lat, preparedNodes[validStart].lng)
+        let initialTargetIdx = preparedNodes.count > 1 ? ((validStart + 1) < preparedNodes.count ? (validStart + 1) : 0) : 0
 
         ensureHandshakeVerified(actionName: "直線巡航", targetCoord: firstCoord) { [weak self] in
             guard let self = self else { return }
@@ -319,12 +322,12 @@ public final class AutoFarmSession: ObservableObject {
             self.loopMode = mode
 
             self.engineQueue.sync {
-                self.syncEngineCoords(lat: firstCoord.0, lng: firstCoord.1, index: validIndex, loop: max(startLoop, 0), cooldown: 0)
+                self.syncEngineCoords(lat: firstCoord.0, lng: firstCoord.1, index: initialTargetIdx, loop: max(startLoop, 0), cooldown: 0)
                 self.waitAccumulatedMs = 0.0
                 self.isFinishingRoute = false
                 self.lastTickTime = Date().timeIntervalSinceReferenceDate
             }
-            self.currentRouteIndex = validIndex
+            self.currentRouteIndex = initialTargetIdx
             self.currentLat = firstCoord.0
             self.currentLng = firstCoord.1
             self.isRoutePaused = false
@@ -645,6 +648,24 @@ public final class AutoFarmSession: ObservableObject {
                 targetLat = node.lat
                 targetLng = node.lng
             }
+        } else if self.executionMode == 0 {
+            let safeIdx = min(max(validIdx, 0), max(self.routePoints.count - 1, 0))
+            let startNode = self.displayWaypoints.indices.contains(validIdx)
+                ? self.displayWaypoints[validIdx]
+                : (self.routePoints.indices.contains(safeIdx) ? self.routePoints[safeIdx] : nil)
+            if let s = startNode {
+                targetLat = s.lat
+                targetLng = s.lng
+            }
+            if self.routePoints.count <= 1 {
+                targetNodeIdx = 0
+            } else if validIdx + 1 < self.routePoints.count {
+                targetNodeIdx = validIdx + 1
+            } else if self.loopMode == .closedLoop {
+                targetNodeIdx = 0
+            } else {
+                targetNodeIdx = self.routePoints.count - 1
+            }
         } else if validIdx < self.routePoints.count {
             targetNodeIdx = validIdx
             targetLat = self.routePoints[validIdx].lat
@@ -884,7 +905,6 @@ public final class AutoFarmSession: ObservableObject {
             self.waitAccumulatedMs = 0.0
             self.isFinishingRoute = false
         }
-        VolumeButtonManager.shared.restoreExactVolumeOnRouteStop()
         if let msg = customToast, !msg.isEmpty {
             showToast(msg)
         }
@@ -989,9 +1009,6 @@ public final class AutoFarmSession: ObservableObject {
     public func ensureEngineRunning() {
         SilentAudioKeepAlive.shared.start()
         BackgroundKeepAlive.shared.start()
-        if !routePoints.isEmpty && !isRoutePaused {
-            VolumeButtonManager.shared.prepareForActiveRoute()
-        }
 
         if engineTimer == nil {
             lastTickTime = Date().timeIntervalSinceReferenceDate
@@ -1140,6 +1157,9 @@ public final class AutoFarmSession: ObservableObject {
                                     } else {
                                         nextIndex = pointsSnapshot.count > 1 ? 1 : 0
                                     }
+                                } else if modeSnapshot == 0 && loopModeSnapshot == .closedLoop && pointsSnapshot.count > 1 {
+                                    let distToFirst = EngineMath.getDistance(lat1: nextLat, lon1: nextLng, lat2: first.lat, lon2: first.lng)
+                                    nextIndex = (distToFirst <= stepDistMeters) ? 1 : 0
                                 } else {
                                     nextIndex = 0
                                 }

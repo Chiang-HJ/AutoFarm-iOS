@@ -920,16 +920,17 @@ public final class SavedDatabaseStore: ObservableObject {
 
             var decompressed = Data()
             decompressed.reserveCapacity(max(expectedSize, 4096))
-            var buffer = [UInt8](repeating: 0, count: 65536)
+            let bufferCount = 65536
+            var buffer = [UInt8](repeating: 0, count: bufferCount)
 
             while true {
                 let rc: Int32 = buffer.withUnsafeMutableBytes { dstRaw in
                     guard let dstBase = dstRaw.bindMemory(to: Bytef.self).baseAddress else { return Z_MEM_ERROR }
                     stream.next_out = dstBase
-                    stream.avail_out = uInt(buffer.count)
+                    stream.avail_out = uInt(bufferCount)
                     return inflate(&stream, Z_NO_FLUSH)
                 }
-                let produced = buffer.count - Int(stream.avail_out)
+                let produced = bufferCount - Int(stream.avail_out)
                 if produced > 0 {
                     decompressed.append(buffer, count: produced)
                 }

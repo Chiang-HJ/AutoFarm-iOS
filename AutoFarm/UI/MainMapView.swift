@@ -33,6 +33,8 @@ public struct MainMapView: UIViewRepresentable {
         mapView.addGestureRecognizer(longPress)
 
         let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tapGesture.cancelsTouchesInView = false
+        tapGesture.delegate = context.coordinator
         mapView.addGestureRecognizer(tapGesture)
 
         let initialCenter = CLLocationCoordinate2D(latitude: session.currentLat, longitude: session.currentLng)
@@ -175,8 +177,8 @@ public struct MainMapView: UIViewRepresentable {
             }
         }
 
-        // 7. 觀測站花田圖層同步：在地圖上直接顯示印字頭花田之多邊形邊界與名牌標記
-        let indiaPoints = station.allPoints.filter { $0.name.hasPrefix("印") }
+        // 7. 觀測站花田圖層同步：在地圖上直接顯示印字頭可見花田之多邊形邊界與名牌標記 (隱藏他人前置卡位與隱藏倒數花田)
+        let indiaPoints = station.allPoints.filter { $0.name.hasPrefix("印") && $0.isVisibleOnMap(myUid: station.stationUid) }
         if context.coordinator.cachedStationPointsCount != indiaPoints.count ||
            context.coordinator.cachedStationLastUpdate != station.lastSyncTime {
             context.coordinator.cachedStationPointsCount = indiaPoints.count
@@ -219,7 +221,7 @@ public struct MainMapView: UIViewRepresentable {
         Coordinator(self)
     }
 
-    public class Coordinator: NSObject, MKMapViewDelegate {
+    public class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var parent: MainMapView
         var currentLocationAnnotation: MKPointAnnotation?
         var lastCameraCenterTrigger: Int = 0
@@ -254,24 +256,18 @@ public struct MainMapView: UIViewRepresentable {
         public func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let stationPoly = overlay as? StationPolygon {
                 let renderer = MKPolygonRenderer(polygon: stationPoly)
-                if stationPoly.point.isCounting {
-                    renderer.fillColor = UIColor.systemRed.withAlphaComponent(0.18)
-                    renderer.strokeColor = UIColor.systemRed.withAlphaComponent(0.7)
-                } else {
-                    renderer.fillColor = UIColor.systemGreen.withAlphaComponent(0.18)
-                    renderer.strokeColor = UIColor.systemGreen.withAlphaComponent(0.7)
-                }
+                let pt = stationPoly.point!
+                let color: UIColor = pt.isCounting ? .systemRed : (pt.isOccupiedPreSlot ? .systemOrange : .systemGreen)
+                renderer.fillColor = color.withAlphaComponent(0.18)
+                renderer.strokeColor = color.withAlphaComponent(0.7)
                 renderer.lineWidth = 1.5
                 return renderer
             } else if let stationCircle = overlay as? StationCircle {
                 let renderer = MKCircleRenderer(circle: stationCircle)
-                if stationCircle.point.isCounting {
-                    renderer.fillColor = UIColor.systemRed.withAlphaComponent(0.18)
-                    renderer.strokeColor = UIColor.systemRed.withAlphaComponent(0.7)
-                } else {
-                    renderer.fillColor = UIColor.systemGreen.withAlphaComponent(0.18)
-                    renderer.strokeColor = UIColor.systemGreen.withAlphaComponent(0.7)
-                }
+                let pt = stationCircle.point!
+                let color: UIColor = pt.isCounting ? .systemRed : (pt.isOccupiedPreSlot ? .systemOrange : .systemGreen)
+                renderer.fillColor = color.withAlphaComponent(0.18)
+                renderer.strokeColor = color.withAlphaComponent(0.7)
                 renderer.lineWidth = 1.5
                 return renderer
             } else if let polyline = overlay as? MKPolyline {
@@ -323,7 +319,7 @@ public struct MainMapView: UIViewRepresentable {
                     view?.annotation = annotation
                 }
                 view?.glyphText = badge.point.name.replacingOccurrences(of: "印", with: "")
-                view?.markerTintColor = badge.point.isCounting ? .systemRed : .systemGreen
+                view?.markerTintColor = badge.point.isCounting ? .systemRed : (badge.point.isOccupiedPreSlot ? .systemOrange : .systemGreen)
                 view?.displayPriority = .defaultLow
                 return view
             }
@@ -369,14 +365,31 @@ public struct MainMapView: UIViewRepresentable {
             }
         }
 
+        public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var view: UIView? = touch.view
+            while let cur = view {
+                if cur is MKAnnotationView { return false }
+                view = cur.superview
+            }
+            return true
+        }
+
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let mapView = gesture.view as? MKMapView else { return }
             let touchPoint = gesture.location(in: mapView)
+            // 優先讓路線航點數字球、目前位置圖標與名牌標記接收點擊，避免被下方花田多邊形搶走
+            for anno in mapView.annotations {
+                let annoPt = mapView.convert(anno.coordinate, toPointTo: mapView)
+                if hypot(touchPoint.x - annoPt.x, touchPoint.y - annoPt.y) <= 24.0 {
+                    return
+                }
+            }
             let touchCoord = mapView.convert(touchPoint, toCoordinateFrom: mapView)
+            let touchMapPoint = MKMapPoint(touchCoord)
 
-            for overlay in mapView.overlays {
+            for overlay in mapView.overlays.reversed() {
                 if let polygon = overlay as? StationPolygon {
-                    if pointInPolygon(point: touchCoord, polygon: polygon.polygonCoordinates) {
+                    if polygon.boundingMapRect.contains(touchMapPoint) && pointInPolygon(point: touchCoord, polygon: polygon.polygonCoordinates) {
                         parent.onSelectStationPoint?(polygon.point)
                         return
                     }

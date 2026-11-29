@@ -21,6 +21,8 @@ public struct DatabaseSheet: View {
     @State private var isRestoreImporterPresented: Bool = false
     @State private var backupShareUrl: URL? = nil
     @State private var isShareBackupPresented: Bool = false
+    @State private var pendingRestoreURL: URL? = nil
+    @State private var isRestoreConfirmPresented: Bool = false
 
     // 新增座標
     @State private var isAddLocationPresented: Bool = false
@@ -101,6 +103,50 @@ public struct DatabaseSheet: View {
             .actionSheet(isPresented: $isResumeRouteChoicePresented) {
                 resumeRouteActionSheet
             }
+            .confirmationDialog("選擇備份還原方式", isPresented: $isRestoreConfirmPresented, titleVisibility: .visible) {
+                Button("合併匯入（保留現有資料）") {
+                    performPendingRestore(merge: true)
+                }
+                Button("覆蓋還原（清空現有資料）", role: .destructive) {
+                    performPendingRestore(merge: false)
+                }
+                Button("取消", role: .cancel) {
+                    cleanupPendingRestore()
+                }
+            } message: {
+                Text("可將備份中的座標與路線合併加入目前資料庫，或清空現有資料後完全覆蓋還原。")
+            }
+        }
+    }
+
+    private func stageRestoreFile(from sourceURL: URL) -> URL? {
+        let isSecured = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if isSecured { sourceURL.stopAccessingSecurityScopedResource() }
+        }
+        let ext = sourceURL.pathExtension.isEmpty ? "dat" : sourceURL.pathExtension
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("autofarm_restore_\(UUID().uuidString).\(ext)")
+        do {
+            let data = try Data(contentsOf: sourceURL)
+            try data.write(to: tempURL, options: .atomic)
+            return tempURL
+        } catch {
+            return nil
+        }
+    }
+
+    private func performPendingRestore(merge: Bool) {
+        guard let url = pendingRestoreURL else { return }
+        defer { cleanupPendingRestore() }
+        let (ok, msg) = db.restoreFullBackup(from: url, merge: merge)
+        session.showToast(msg, isError: !ok)
+    }
+
+    private func cleanupPendingRestore() {
+        if let url = pendingRestoreURL {
+            try? FileManager.default.removeItem(at: url)
+            pendingRestoreURL = nil
         }
     }
 
@@ -188,7 +234,7 @@ public struct DatabaseSheet: View {
                     Button(action: {
                         isRestoreImporterPresented = true
                     }) {
-                        Label("還原全庫備份 (JSON)", systemImage: "square.and.arrow.down")
+                        Label("還原全庫備份 (JSON / ZIP)", systemImage: "square.and.arrow.down")
                     }
                 }
             } label: {
@@ -198,16 +244,21 @@ public struct DatabaseSheet: View {
         }
         .fileImporter(
             isPresented: $isRestoreImporterPresented,
-            allowedContentTypes: [UTType.json, UTType.data, UTType.item],
+            allowedContentTypes: [UTType.json, UTType.zip, UTType.data, UTType.item],
             allowsMultipleSelection: false
         ) { result in
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                let (ok, msg) = db.restoreFullBackup(from: url, merge: false)
-                session.toastMessage = msg
+                if let staged = stageRestoreFile(from: url) {
+                    cleanupPendingRestore()
+                    pendingRestoreURL = staged
+                    isRestoreConfirmPresented = true
+                } else {
+                    session.showToast("無法讀取所選備份檔案", isError: true)
+                }
             case .failure(let err):
-                session.toastMessage = "還原失敗: \(err.localizedDescription)"
+                session.showToast("還原失敗: \(err.localizedDescription)", isError: true)
             }
         }
     }

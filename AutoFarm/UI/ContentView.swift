@@ -74,6 +74,14 @@ public struct ContentView: View {
                 },
                 onSelectStationPoint: { point in
                     hideKeyboard()
+                    if point.isCounting {
+                        session.showToast("【\(point.name)】冷卻倒數中（剩餘 \(point.remainingFormatted)）")
+                        return
+                    }
+                    if point.isOccupiedPreSlot, point.occupierUid != station.stationUid {
+                        session.showToast("【\(point.name)】目前已有花友（\(point.planter.isEmpty ? "他人" : point.planter)）卡位中", isError: true)
+                        return
+                    }
                     self.selectedWaypointIndex = nil
                     self.selectedSingleCoord = nil
                     self.selectedStationPointForSlot = point

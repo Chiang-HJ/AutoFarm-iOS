@@ -24,6 +24,11 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
     public var latitude: Double?
     public var longitude: Double?
     private var _isCounting: Bool = false
+    private var isExpiredTimer: Bool {
+        guard _isCounting else { return false }
+        let now = Date().timeIntervalSince1970 * 1000
+        return (endTime - now) <= 1000.0
+    }
     public var isCounting: Bool {
         get {
             guard _isCounting else { return false }
@@ -44,8 +49,8 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
     private var _planter: String = ""
     public var planter: String {
         get {
-            // 待命狀態自動清空暱稱
-            return isCounting ? _planter : ""
+            // 僅在計時已過期時清空；非計時狀態下保留已寫入的卡位佔用人（對齊網頁端）
+            return isExpiredTimer ? "" : _planter
         }
         set {
             _planter = newValue
@@ -55,7 +60,7 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
     private var _occupierUid: String? = nil
     public var occupierUid: String? {
         get {
-            return isCounting ? _occupierUid : nil
+            return isExpiredTimer ? nil : _occupierUid
         }
         set {
             _occupierUid = newValue
@@ -65,8 +70,7 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
     private var _remark: String = ""
     public var remark: String {
         get {
-            // 待命狀態自動清空備註
-            return isCounting ? _remark : ""
+            return isExpiredTimer ? "" : _remark
         }
         set {
             _remark = newValue
@@ -76,6 +80,40 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
     public var customHours: Double?
     public var hull: [HullPoint]?
     public var seedlings: Int?
+    public var linkedPoints: String?
+
+    /// 處於前置卡位中 (尚未啟動倒數，但已有佔用人、備註或 UID)
+    public var isOccupiedPreSlot: Bool {
+        guard !isCounting else { return false }
+        let hasPlanter = !planter.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasRemark = !remark.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasUid = !(occupierUid ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return hasPlanter || hasRemark || hasUid
+    }
+
+    public func isVisibleInPublicIdle(myUid: String) -> Bool {
+        guard !isCounting else { return false }
+        if isOccupiedPreSlot {
+            if !myUid.isEmpty, occupierUid == myUid { return true }
+            return false
+        }
+        return true
+    }
+
+    public func isVisibleInPublicCooling(myUid: String) -> Bool {
+        guard isCounting else { return false }
+        let now = Date().timeIntervalSince1970 * 1000
+        let currentlyHidden = isHidden && ((unhideTime ?? 0) > now)
+        if currentlyHidden {
+            if !myUid.isEmpty, occupierUid == myUid { return true }
+            return false
+        }
+        return true
+    }
+
+    public func isVisibleOnMap(myUid: String) -> Bool {
+        return isCounting ? isVisibleInPublicCooling(myUid: myUid) : isVisibleInPublicIdle(myUid: myUid)
+    }
 
     private enum CodingKeys: String, CodingKey {
         case index, name, coordsString, latitude, longitude
@@ -84,7 +122,7 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
         case _planter = "planter"
         case _occupierUid = "occupierUid"
         case _remark = "remark"
-        case customHours, hull, seedlings
+        case customHours, hull, seedlings, linkedPoints
     }
 
     public init(
@@ -104,7 +142,8 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
         remark: String = "",
         customHours: Double? = nil,
         hull: [HullPoint]? = nil,
-        seedlings: Int? = nil
+        seedlings: Int? = nil,
+        linkedPoints: String? = nil
     ) {
         self.index = index
         self.name = name
@@ -117,12 +156,15 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
         self.cooldown = cooldown
         self.isHidden = isHidden
         self.unhideTime = unhideTime
-        self._planter = isCounting ? planter : ""
-        self._occupierUid = isCounting ? occupierUid : nil
-        self._remark = isCounting ? remark : ""
+        let now = Date().timeIntervalSince1970 * 1000
+        let expired = isCounting && (endTime - now <= 1000.0)
+        self._planter = expired ? "" : planter
+        self._occupierUid = expired ? nil : occupierUid
+        self._remark = expired ? "" : remark
         self.customHours = customHours
         self.hull = hull
         self.seedlings = seedlings
+        self.linkedPoints = linkedPoints
     }
 
     /// 提取顯示於地圖與清單的精簡編號標籤 (如 印69A -> 69A, 印新14 -> 新14, 菲41 -> 41)
@@ -263,6 +305,13 @@ public final class FlowerStationManager: ObservableObject {
     private var refreshToken: String = ""
     private var tokenExpiresAt: Date = Date.distantPast
     private var pollTimer: Timer?
+    private var isTriggeringCountdown: Bool = false
+
+    public enum RoutePrefPurpose: String {
+        case general = ""
+        case plant = "Plant_"
+        case harvest = "Harvest_"
+    }
 
     private let userDefaults = UserDefaults.standard
     private let kActiveCardKey = "FlowerStation_ActiveCard"
@@ -279,12 +328,19 @@ public final class FlowerStationManager: ObservableObject {
         }
     }
 
-    public func getPreferredRouteName(for flowerName: String) -> String? {
-        userDefaults.string(forKey: "Station_RoutePref_\(flowerName)")
+    public func getPreferredRouteName(for flowerName: String, purpose: RoutePrefPurpose = .general) -> String? {
+        if purpose != .general, let specific = userDefaults.string(forKey: "Station_\(purpose.rawValue)RoutePref_\(flowerName)") {
+            return specific
+        }
+        return userDefaults.string(forKey: "Station_RoutePref_\(flowerName)")
     }
 
-    public func setPreferredRouteName(_ routeName: String, for flowerName: String) {
-        userDefaults.set(routeName, forKey: "Station_RoutePref_\(flowerName)")
+    public func setPreferredRouteName(_ routeName: String, for flowerName: String, purpose: RoutePrefPurpose = .general) {
+        if purpose != .general {
+            userDefaults.set(routeName, forKey: "Station_\(purpose.rawValue)RoutePref_\(flowerName)")
+        } else {
+            userDefaults.set(routeName, forKey: "Station_RoutePref_\(flowerName)")
+        }
     }
     private let kStationUidKey = "FlowerStation_Uid"
     private let kStationTokenKey = "FlowerStation_IdToken"
@@ -612,17 +668,18 @@ public final class FlowerStationManager: ObservableObject {
         var isCounting = raw["isCounting"] as? Bool ?? false
         let endTime = raw["endTime"] as? Double ?? (raw["endTime"] as? Int64).map { Double($0) } ?? 0.0
         let now = Date().timeIntervalSince1970 * 1000
-        if isCounting && (endTime - now <= 1000.0) {
+        let expired = isCounting && (endTime - now <= 1000.0)
+        if expired {
             isCounting = false
         }
         let duration = raw["duration"] as? Double ?? (raw["duration"] as? Int64).map { Double($0) }
         let cooldown = raw["cooldown"] as? String ?? (raw["cooldown"] as? Int).map { String($0) } ?? "23"
         let isHidden = raw["isHidden"] as? Bool ?? false
         let unhideTime = raw["unhideTime"] as? Double
-        // 待命的花田一律自動清空暱稱與備註
-        let planter = isCounting ? (raw["planter"] as? String ?? "") : ""
-        let occupierUid = isCounting ? (raw["occupierUid"] as? String) : nil
-        let remark = isCounting ? (raw["remark"] as? String ?? "") : ""
+        // 僅在倒數計時已結束時清空；未計時的前置卡位須保留佔用者與備註
+        let planter = expired ? "" : (raw["planter"] as? String ?? "")
+        let occupierUid = expired ? nil : (raw["occupierUid"] as? String)
+        let remark = expired ? "" : (raw["remark"] as? String ?? "")
         let customHours = raw["customHours"] as? Double
 
         var hullPoints: [HullPoint]? = nil
@@ -640,6 +697,7 @@ public final class FlowerStationManager: ObservableObject {
         }
 
         let seedlings = raw["seedlings"] as? Int
+        let linkedPoints = raw["linkedPoints"] as? String
 
         return FlowerStationPoint(
             index: index,
@@ -658,11 +716,106 @@ public final class FlowerStationManager: ObservableObject {
             remark: remark,
             customHours: customHours,
             hull: hullPoints,
-            seedlings: seedlings
+            seedlings: seedlings,
+            linkedPoints: linkedPoints
         )
     }
 
-    // MARK: - 核心動作 1：前置立即卡位 (寫入 planter，讓其他人看不到此花田)
+    // MARK: - 差分花田雙向連動解析 (對齊網頁端 04_timer-wishlist.js)
+    public func getLinkedPointIndices(for targetIndex: Int) -> [Int] {
+        guard let targetPoint = allPoints.first(where: { $0.index == targetIndex }) else { return [] }
+        var linkedSet = Set<Int>()
+        let targetName = targetPoint.name.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        func parseNames(_ str: String?) -> [String] {
+            guard let str = str, !str.isEmpty else { return [] }
+            let sep = CharacterSet(charactersIn: ",，、 \t\r\n")
+            return str.components(separatedBy: sep).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+
+        func stripPrefix(_ s: String) -> String {
+            return s.hasPrefix("印") ? String(s.dropFirst()) : s
+        }
+
+        func findIndexByName(_ name: String) -> Int? {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let clean = stripPrefix(trimmed)
+            for p in allPoints {
+                let pName = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if pName == trimmed || stripPrefix(pName) == clean || String(p.index) == trimmed {
+                    return p.index
+                }
+            }
+            return nil
+        }
+
+        // 1. 直接指定的 linkedPoints
+        for name in parseNames(targetPoint.linkedPoints) {
+            if let idx = findIndexByName(name), idx != targetIndex {
+                linkedSet.insert(idx)
+            }
+        }
+
+        // 2. 反向引用
+        let tClean = stripPrefix(targetName)
+        for otherPoint in allPoints where otherPoint.index != targetIndex {
+            let refs = parseNames(otherPoint.linkedPoints)
+            let refersToTarget = refs.contains { ref in
+                ref == targetName || stripPrefix(ref) == tClean || ref == String(targetIndex)
+            }
+            if refersToTarget {
+                linkedSet.insert(otherPoint.index)
+            }
+        }
+
+        // 3. 命名規則自動推導 (69A<->69+70, 印8<->印8-1/8-2, 印94全<->印94A/B/C)
+        if linkedSet.isEmpty {
+            func capture(_ pattern: String, options: NSRegularExpression.Options = []) -> [String]? {
+                guard let regex = try? NSRegularExpression(pattern: pattern, options: options),
+                      let match = regex.firstMatch(in: targetName, range: NSRange(targetName.startIndex..., in: targetName)) else {
+                    return nil
+                }
+                return (0..<match.numberOfRanges).compactMap { i in
+                    Range(match.range(at: i), in: targetName).map { String(targetName[$0]) }
+                }
+            }
+
+            if let f = capture("[（\\(](.*?)[）\\)]"), f.count >= 2, f[1].contains("+") {
+                for p in f[1].split(separator: "+").map({ String($0).trimmingCharacters(in: .whitespaces) }) {
+                    if let idx = findIndexByName(p), idx != targetIndex { linkedSet.insert(idx) }
+                }
+            } else if let d = capture("^([^\\d]*)(\\d+)-(\\d+)$"), d.count >= 3, let baseNum = Int(d[2]) {
+                let prefix = d[1].isEmpty ? "印" : d[1]
+                if let idx = findIndexByName("\(prefix)\(baseNum)"), idx != targetIndex { linkedSet.insert(idx) }
+            } else if let a = capture("^([^\\d]*)(\\d+)全$"), a.count >= 3, let baseNum = Int(a[2]) {
+                let prefix = a[1].isEmpty ? "印" : a[1]
+                for letter in ["A", "B", "C", "D"] {
+                    if let idx = findIndexByName("\(prefix)\(baseNum)\(letter)"), idx != targetIndex { linkedSet.insert(idx) }
+                }
+            } else if let df = capture("^([^\\d]*)(\\d+)([A-Za-z])$", options: .caseInsensitive), df.count >= 4, let baseNum = Int(df[2]) {
+                let prefix = df[1].isEmpty ? "印" : df[1]
+                if let candAll = findIndexByName("\(prefix)\(baseNum)全"), candAll != targetIndex {
+                    linkedSet.insert(candAll)
+                } else {
+                    if let c1 = findIndexByName("\(prefix)\(baseNum)"), c1 != targetIndex { linkedSet.insert(c1) }
+                    if let c2 = findIndexByName("\(prefix)\(baseNum + 1)"), c2 != targetIndex { linkedSet.insert(c2) }
+                }
+            } else if let n = capture("^([^\\d]*)(\\d+)$"), n.count >= 3, let num = Int(n[2]) {
+                let prefix = n[1].isEmpty ? "印" : n[1]
+                if let cDiff = findIndexByName("\(prefix)\(num)A"), cDiff != targetIndex { linkedSet.insert(cDiff) }
+                if let cPrevDiff = findIndexByName("\(prefix)\(num - 1)A"), cPrevDiff != targetIndex { linkedSet.insert(cPrevDiff) }
+                if let cAll = findIndexByName("\(prefix)\(num)全"), cAll != targetIndex { linkedSet.insert(cAll) }
+                for sub in 1...3 {
+                    if let cSub = findIndexByName("\(prefix)\(num)-\(sub)"), cSub != targetIndex { linkedSet.insert(cSub) }
+                }
+            }
+        }
+
+        return Array(linkedSet)
+    }
+
+    // MARK: - 核心動作 1：前置立即卡位 (寫入 planter 並同步差分連動花田)
     public func occupySpot(
         pointIndex: Int,
         pointName: String,
@@ -679,7 +832,7 @@ public final class FlowerStationManager: ObservableObject {
                 return
             }
 
-            let urlStr = "\(self.databaseBaseUrl)/flowerPoints/\(pointIndex).json?auth=\(token)"
+            let urlStr = "\(self.databaseBaseUrl)/flowerPoints.json?auth=\(token)"
             guard let url = URL(string: urlStr) else {
                 completion(false, "點位網址無效")
                 return
@@ -691,13 +844,19 @@ public final class FlowerStationManager: ObservableObject {
             req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
 
             let effectiveUid = self.stationUid.isEmpty ? "autofarm_user" : self.stationUid
+            let linkedIndices = self.getLinkedPointIndices(for: pointIndex)
 
-            let patchData: [String: Any] = [
-                "planter": planterNickname,
-                "occupierUid": effectiveUid,
-                "isCounting": false,
-                "remark": remark
+            var patchData: [String: Any] = [
+                "\(pointIndex)/planter": planterNickname,
+                "\(pointIndex)/occupierUid": effectiveUid,
+                "\(pointIndex)/isCounting": false,
+                "\(pointIndex)/remark": remark
             ]
+            for lIdx in linkedIndices {
+                patchData["\(lIdx)/planter"] = planterNickname
+                patchData["\(lIdx)/occupierUid"] = effectiveUid
+                patchData["\(lIdx)/remark"] = remark
+            }
 
             guard let body = try? JSONSerialization.data(withJSONObject: patchData) else {
                 completion(false, "資料序列化失敗")
@@ -724,7 +883,8 @@ public final class FlowerStationManager: ObservableObject {
                     DispatchQueue.main.async {
                         self.saveActiveCard(card)
                         self.fetchFlowerPoints()
-                        completion(true, "卡位成功！已在觀測站鎖定【\(pointName)】")
+                        let linkNote = linkedIndices.isEmpty ? "" : " (已同步 \(linkedIndices.count) 個連動花田)"
+                        completion(true, "卡位成功！已在觀測站鎖定【\(pointName)】\(linkNote)")
                     }
                 } else {
                     DispatchQueue.main.async {
@@ -735,12 +895,20 @@ public final class FlowerStationManager: ObservableObject {
         }
     }
 
-    // MARK: - 核心動作 2：第二圈起跑時自動啟動開花倒數計時
+    // MARK: - 核心動作 2：第二圈起跑時自動啟動開花倒數計時 (含防重發鎖與差分連動)
     public func triggerLoop2Countdown(completion: ((Bool) -> Void)? = nil) {
-        guard let card = self.activeCard, !card.isCountdownStarted else {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async {
+                self.triggerLoop2Countdown(completion: completion)
+            }
+            return
+        }
+
+        guard let card = self.activeCard, !card.isCountdownStarted, !self.isTriggeringCountdown else {
             completion?(false)
             return
         }
+        self.isTriggeringCountdown = true
 
         let syncedNow = Date().timeIntervalSince1970 * 1000
         let durationMs = card.durationHours * 3600.0 * 1000.0
@@ -761,12 +929,14 @@ public final class FlowerStationManager: ObservableObject {
 
         ensureValidToken { [weak self] token in
             guard let self = self, let token = token else {
+                DispatchQueue.main.async { self?.isTriggeringCountdown = false }
                 completion?(false)
                 return
             }
 
-            let urlStr = "\(self.databaseBaseUrl)/flowerPoints/\(card.pointIndex).json?auth=\(token)"
+            let urlStr = "\(self.databaseBaseUrl)/flowerPoints.json?auth=\(token)"
             guard let url = URL(string: urlStr) else {
+                DispatchQueue.main.async { self.isTriggeringCountdown = false }
                 completion?(false)
                 return
             }
@@ -776,20 +946,27 @@ public final class FlowerStationManager: ObservableObject {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
 
-            var patchData: [String: Any] = [
-                "isCounting": true,
-                "endTime": endTime,
-                "duration": durationMs,
-                "cooldown": "\(card.durationHours)",
-                "isHidden": card.isHidden,
-                "planter": card.planterNickname,
-                "occupierUid": self.stationUid.isEmpty ? "autofarm_user" : self.stationUid
-            ]
-            if let uh = unhideTime {
-                patchData["unhideTime"] = uh
+            let effectiveUid = self.stationUid.isEmpty ? "autofarm_user" : self.stationUid
+            let linkedIndices = self.getLinkedPointIndices(for: card.pointIndex)
+            let targetIndices = [card.pointIndex] + linkedIndices
+
+            var patchData: [String: Any] = [:]
+            for idx in targetIndices {
+                patchData["\(idx)/isCounting"] = true
+                patchData["\(idx)/endTime"] = endTime
+                patchData["\(idx)/duration"] = durationMs
+                patchData["\(idx)/cooldown"] = "\(card.durationHours)"
+                patchData["\(idx)/isHidden"] = card.isHidden
+                patchData["\(idx)/unhideTime"] = unhideTime ?? NSNull()
+                patchData["\(idx)/planter"] = card.planterNickname
+                patchData["\(idx)/occupierUid"] = effectiveUid
+                if !card.remark.isEmpty {
+                    patchData["\(idx)/remark"] = card.remark
+                }
             }
 
             guard let body = try? JSONSerialization.data(withJSONObject: patchData) else {
+                DispatchQueue.main.async { self.isTriggeringCountdown = false }
                 completion?(false)
                 return
             }
@@ -797,17 +974,17 @@ public final class FlowerStationManager: ObservableObject {
 
             URLSession.shared.dataTask(with: req) { _, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if error == nil && (status == 200 || status == 204) {
-                    var updatedCard = card
-                    updatedCard.isCountdownStarted = true
-                    DispatchQueue.main.async {
+                DispatchQueue.main.async {
+                    self.isTriggeringCountdown = false
+                    if error == nil && (status == 200 || status == 204) {
+                        var updatedCard = card
+                        updatedCard.isCountdownStarted = true
                         self.saveActiveCard(updatedCard)
                         self.fetchFlowerPoints()
-                        AutoFarmSession.shared.showToast("觀測站【\(card.pointName)】已自動開始開花倒數！")
+                        let linkNote = linkedIndices.isEmpty ? "" : " (已連動 \(linkedIndices.count) 個花田)"
+                        AutoFarmSession.shared.showToast("觀測站【\(card.pointName)】已自動開始開花倒數！\(linkNote)")
                         completion?(true)
-                    }
-                } else {
-                    DispatchQueue.main.async {
+                    } else {
                         completion?(false)
                     }
                 }
@@ -815,7 +992,7 @@ public final class FlowerStationManager: ObservableObject {
         }
     }
 
-    // MARK: - 核心動作 3：中途終止清空卡位以釋放花田
+    // MARK: - 核心動作 3：中途終止清空卡位以釋放花田 (含清除 occupierUid 與差分連動)
     public func releaseSpot(pointIndex: Int, completion: ((Bool) -> Void)? = nil) {
         ensureValidToken { [weak self] token in
             guard let self = self, let token = token else {
@@ -823,7 +1000,7 @@ public final class FlowerStationManager: ObservableObject {
                 return
             }
 
-            let urlStr = "\(self.databaseBaseUrl)/flowerPoints/\(pointIndex).json?auth=\(token)"
+            let urlStr = "\(self.databaseBaseUrl)/flowerPoints.json?auth=\(token)"
             guard let url = URL(string: urlStr) else {
                 completion?(false)
                 return
@@ -834,13 +1011,16 @@ public final class FlowerStationManager: ObservableObject {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
 
-            let patchData: [String: Any?] = [
-                "planter": "",
-                "occupierUid": nil,
-                "remark": ""
-            ]
+            let linkedIndices = self.getLinkedPointIndices(for: pointIndex)
+            let targetIndices = [pointIndex] + linkedIndices
+            var patchData: [String: Any] = [:]
+            for idx in targetIndices {
+                patchData["\(idx)/planter"] = ""
+                patchData["\(idx)/occupierUid"] = NSNull()
+                patchData["\(idx)/remark"] = ""
+            }
 
-            guard let body = try? JSONSerialization.data(withJSONObject: patchData.compactMapValues { $0 }) else {
+            guard let body = try? JSONSerialization.data(withJSONObject: patchData) else {
                 completion?(false)
                 return
             }
@@ -862,6 +1042,23 @@ public final class FlowerStationManager: ObservableObject {
         }
     }
 
+    /// 數字邊界檢查：避免「印1」誤配「印10~19」，精確比對數字尾端
+    private func containsTokenWithNumberBoundary(haystack: String, needle: String) -> Bool {
+        guard !needle.isEmpty, !haystack.isEmpty else { return false }
+        let needBoundary = needle.last?.isASCII == true && needle.last?.isNumber == true
+        var searchStart = haystack.startIndex
+        while let range = haystack.range(of: needle, range: searchStart..<haystack.endIndex) {
+            if !needBoundary { return true }
+            if range.upperBound == haystack.endIndex { return true }
+            let nextChar = haystack[range.upperBound]
+            if !(nextChar.isASCII && nextChar.isNumber) {
+                return true
+            }
+            searchStart = haystack.index(after: range.lowerBound)
+        }
+        return false
+    }
+
     // MARK: - 路線與花田智慧匹配
     public func findMatchingFlower(for routeName: String, firstPointCoord: CLLocationCoordinate2D? = nil) -> FlowerStationPoint? {
         let cleanRouteName = cleanNameTokens(routeName)
@@ -876,21 +1073,25 @@ public final class FlowerStationManager: ObservableObject {
             }
         }
 
-        // 2. 第二階：乾淨名稱互相包含 (字數 >= 2)
+        // 2. 第二階：乾淨名稱包含比對 (強制數字邊界，避免「印1」配對「印10」)
         if cleanRouteName.count >= 2 {
             for pt in allPoints {
                 let cleanPt = cleanNameTokens(pt.name)
-                if cleanPt.count >= 2 && (cleanRouteName.contains(cleanPt) || cleanPt.contains(cleanRouteName)) {
+                if cleanPt.count >= 2 &&
+                    (containsTokenWithNumberBoundary(haystack: cleanRouteName, needle: cleanPt) ||
+                     containsTokenWithNumberBoundary(haystack: cleanPt, needle: cleanRouteName)) {
                     return pt
                 }
             }
         }
 
-        // 3. 第三階：原始名稱包含比對
+        // 3. 第三階：原始名稱包含比對 (同樣強制數字邊界)
         let rawTrimmed = routeName.trimmingCharacters(in: .whitespacesAndNewlines)
         if rawTrimmed.count >= 2 {
             for pt in allPoints {
-                if pt.name.count >= 2 && (rawTrimmed.contains(pt.name) || pt.name.contains(rawTrimmed)) {
+                if pt.name.count >= 2 &&
+                    (containsTokenWithNumberBoundary(haystack: rawTrimmed, needle: pt.name) ||
+                     containsTokenWithNumberBoundary(haystack: pt.name, needle: rawTrimmed)) {
                     return pt
                 }
             }
@@ -915,23 +1116,27 @@ public final class FlowerStationManager: ObservableObject {
         return nil
     }
 
-    public func findMatchingRoutes(for flower: FlowerStationPoint) -> [StationRouteMatch] {
+    public func findMatchingRoutes(for flower: FlowerStationPoint, purpose: RoutePrefPurpose = .harvest) -> [StationRouteMatch] {
         let cleanPt = cleanNameTokens(flower.name)
         let allRoutes = SavedDatabaseStore.shared.savedRoutes
         var matches: [StationRouteMatch] = []
 
         for r in allRoutes {
             let cleanR = cleanNameTokens(r.name)
-            let isNameMatch = (!cleanPt.isEmpty && cleanR.contains(cleanPt)) ||
-                              (!cleanR.isEmpty && cleanPt.contains(cleanR)) ||
-                              r.name.contains(flower.name) || flower.name.contains(r.name)
-            
-            // 空間近距離比對 (門檻 1500 公尺)
+            let isNameMatch = (!cleanPt.isEmpty && containsTokenWithNumberBoundary(haystack: cleanR, needle: cleanPt)) ||
+                              (!cleanR.isEmpty && containsTokenWithNumberBoundary(haystack: cleanPt, needle: cleanR)) ||
+                              containsTokenWithNumberBoundary(haystack: r.name, needle: flower.name) ||
+                              containsTokenWithNumberBoundary(haystack: flower.name, needle: r.name)
+
+            // 空間近距離比對 (門檻 350 公尺內任意路線節點，避免 1.5km 誤配鄰近花田)
             var isCoordMatch = false
             var dist = Double.infinity
-            if let fCoord = flower.coordinate, let first = r.nodes.first {
-                dist = EngineMath.getDistance(lat1: fCoord.latitude, lon1: fCoord.longitude, lat2: first.lat, lon2: first.lng)
-                if dist < 1500.0 { isCoordMatch = true }
+            if let fCoord = flower.coordinate, !r.nodes.isEmpty {
+                for node in r.nodes {
+                    let d = EngineMath.getDistance(lat1: fCoord.latitude, lon1: fCoord.longitude, lat2: node.lat, lon2: node.lng)
+                    if d < dist { dist = d }
+                }
+                if dist < 350.0 { isCoordMatch = true }
             }
 
             if isNameMatch || isCoordMatch {
@@ -941,14 +1146,14 @@ public final class FlowerStationManager: ObservableObject {
                 if cleanR == cleanPt { score += 40 }
                 else if isNameMatch { score += 25 }
                 if isCoordMatch {
-                    score += dist < 300.0 ? 30 : (dist < 800.0 ? 20 : 10)
+                    score += dist < 120.0 ? 30 : (dist < 250.0 ? 20 : 10)
                 }
                 matches.append(StationRouteMatch(route: r, isHarvestRecommended: isHarvest, matchScore: score))
             }
         }
 
-        // 推薦收果實排最前面，並優先排入使用者偏好指定路線
-        let prefName = getPreferredRouteName(for: flower.name)
+        // 推薦收果實排最前面，並優先排入該用途的偏好指定路線
+        let prefName = getPreferredRouteName(for: flower.name, purpose: purpose)
         matches.sort { (a, b) -> Bool in
             if let pref = prefName {
                 if a.route.name == pref && b.route.name != pref { return true }
@@ -968,7 +1173,7 @@ public final class FlowerStationManager: ObservableObject {
         let removes = [
             "路線:", "路徑:", "執行路線:", "路線：", "路徑：", "執行路線：",
             "[", "]", "【", "】", "(", ")", "（", "）", " ", "-", "_",
-            "種花", "採果", "大花", "模式", "80米", "80m", "80", "28m", "24m",
+            "種花", "採果", "大花", "模式", "80米", "80m", "28m", "24m",
             "巡航", "路線", "路徑", "種", "收", "花", "果", "循環", "雙圈", "單圈",
             "逆時針", "順時針", "定點", "自動"
         ]

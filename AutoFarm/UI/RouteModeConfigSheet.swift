@@ -287,6 +287,7 @@ public struct RouteModeConfigSheet: View {
         ud.set(flowerAlternate, forKey: "cfg_flowerAlternate")
         ud.set(fruitWalkDistance, forKey: "cfg_fruitWalkDistance")
         ud.set(fruitLoops, forKey: "cfg_fruitLoops")
+        AutoFarmSession.shared.flowerSettings = MultiFlowerSettings.loadSaved()
     }
 
     private func loadSavedPreferences() {

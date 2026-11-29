@@ -53,7 +53,7 @@ public final class AutoFarmSession: ObservableObject {
     @Published public var executionMode: Int = 0 // 0: 直線, 1: 種花, 2: 果實, 3: 同心圓
     @Published public var loopMode: LoopMode = .closedLoop
     @Published public var fruitWalkDistance: Double = 80.0
-    @Published public var flowerSettings: MultiFlowerSettings = MultiFlowerSettings()
+    @Published public var flowerSettings: MultiFlowerSettings = MultiFlowerSettings.loadSaved()
 
     @Published public var etaString: String = "--:--"
     @Published public var toastMessage: String? = nil
@@ -103,16 +103,24 @@ public final class AutoFarmSession: ObservableObject {
     /// 當前正在行進的基準航點索引 (0-based)
     public var currentDisplayIndex: Int {
         guard !routePoints.isEmpty, currentRouteIndex < routePoints.count else { return 0 }
+        let maxDisp = max(displayWaypoints.count - 1, 0)
         if executionMode == 1 { // 種花模式：取當前節點的花苞編號
             if let flowerIdx = routePoints[currentRouteIndex].flowerIndex, flowerIdx > 0 {
-                return min(max(flowerIdx - 1, 0), max(displayWaypoints.count - 1, 0))
+                return min(max(flowerIdx - 1, 0), maxDisp)
             }
+        } else if executionMode == 2 { // 跳收果實：取當前節點的果實編號
+            if let fruitIdx = routePoints[currentRouteIndex].fruitIndex, fruitIdx > 0 {
+                return min(max(fruitIdx - 1, 0), maxDisp)
+            }
+        } else if executionMode == 0, !originalBasePoints.isEmpty {
+            // 直線閉合路線僅在尾端多 1 個返回起點節點，直接對映索引，避免整數比例計算在 index 1 捨去為 0
+            return currentRouteIndex < originalBasePoints.count ? currentRouteIndex : 0
         }
         if !originalBasePoints.isEmpty && routePoints.count > originalBasePoints.count {
             let ratio = Double(currentRouteIndex) / Double(routePoints.count)
             return min(Int(ratio * Double(originalBasePoints.count)), max(originalBasePoints.count - 1, 0))
         }
-        return min(currentRouteIndex, max(displayWaypoints.count - 1, 0))
+        return min(currentRouteIndex, maxDisp)
     }
 
     private var engineTimer: DispatchSourceTimer?
@@ -123,6 +131,11 @@ public final class AutoFarmSession: ObservableObject {
     private var waitAccumulatedMs: Double = 0.0
     private var lastAutoSaveTime: TimeInterval = 0.0
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+    private static let etaDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
 
     // Engine State: 嚴格於 engineQueue 維護連續精確座標，杜絕因主執行緒節流更新被丟棄導致的 1/4 假性降速
     private var engineLat: Double = 25.033964
@@ -130,13 +143,18 @@ public final class AutoFarmSession: ObservableObject {
     private var engineRouteIndex: Int = 0
     private var engineCurrentLoop: Int = 0
     private var engineCooldownSec: Int = 0
+    private var pendingLoopTeleportWaitSec: Int = 0
+    private var isFinishingRoute: Bool = false
 
     private func syncEngineCoords(lat: Double, lng: Double, index: Int? = nil, loop: Int? = nil, cooldown: Int? = nil) {
         self.engineLat = lat
         self.engineLng = lng
         if let idx = index { self.engineRouteIndex = idx }
         if let lp = loop { self.engineCurrentLoop = lp }
-        if let cd = cooldown { self.engineCooldownSec = cd }
+        if let cd = cooldown {
+            self.engineCooldownSec = cd
+            self.pendingLoopTeleportWaitSec = 0
+        }
     }
 
     /// 發送靜音本機通知橫幅 (即使在皮克敏介面也能看見上下點切換提示)
@@ -285,26 +303,34 @@ public final class AutoFarmSession: ObservableObject {
     /// 啟動直線巡航
     public func startLinearRoute(name: String, basePoints: [RouteNode], loops: Int, mode: LoopMode, startLoop: Int = 0, startIndex: Int = 0) {
         guard !basePoints.isEmpty else { return }
-        ensureHandshakeVerified(actionName: "直線巡航") { [weak self] in
+        let preparedNodes = LinearPatrolEngine.prepareRouteNodes(basePoints: basePoints, mode: mode)
+        guard !preparedNodes.isEmpty else { return }
+        let validIndex = min(max(startIndex, 0), preparedNodes.count - 1)
+        let firstCoord = (preparedNodes[validIndex].lat, preparedNodes[validIndex].lng)
+
+        ensureHandshakeVerified(actionName: "直線巡航", targetCoord: firstCoord) { [weak self] in
             guard let self = self else { return }
             self.originalBasePoints = basePoints
-            self.routePoints = LinearPatrolEngine.prepareRouteNodes(basePoints: basePoints, mode: mode)
+            self.routePoints = preparedNodes
             self.activeRouteName = name
             self.routeLoopTarget = loops
             self.routeCurrentLoop = max(startLoop, 0)
             self.executionMode = 0
             self.loopMode = mode
 
-            let validIndex = min(max(startIndex, 0), self.routePoints.count - 1)
+            self.engineQueue.sync {
+                self.syncEngineCoords(lat: firstCoord.0, lng: firstCoord.1, index: validIndex, loop: max(startLoop, 0), cooldown: 0)
+                self.waitAccumulatedMs = 0.0
+                self.isFinishingRoute = false
+                self.lastTickTime = Date().timeIntervalSinceReferenceDate
+            }
             self.currentRouteIndex = validIndex
-            self.currentLat = self.routePoints[validIndex].lat
-            self.currentLng = self.routePoints[validIndex].lng
-            self.syncEngineCoords(lat: self.routePoints[validIndex].lat, lng: self.routePoints[validIndex].lng, index: validIndex, loop: max(startLoop, 0), cooldown: 0)
+            self.currentLat = firstCoord.0
+            self.currentLng = firstCoord.1
             self.isRoutePaused = false
             self.cooldownRemainingSec = 0
-            self.waitAccumulatedMs = 0.0
 
-            self.pushCurrentLocation()
+            self.pushCurrentLocation(lat: firstCoord.0, lng: firstCoord.1)
             self.ensureEngineRunning()
             SavedDatabaseStore.shared.useRoute(name: name)
             SavedDatabaseStore.shared.addLinearRouteHistory(name: name, basePoints: basePoints, loops: loops, mode: mode)
@@ -315,26 +341,34 @@ public final class AutoFarmSession: ObservableObject {
     /// 啟動多花點雙圈種花
     public func startFlowerRoute(name: String, basePoints: [RouteNode], loops: Int, settings: MultiFlowerSettings, startLoop: Int = 0, startIndex: Int = 0) {
         guard !basePoints.isEmpty else { return }
-        ensureHandshakeVerified(actionName: "繞圈種花") { [weak self] in
+        let preparedNodes = FlowerPlantingEngine.generateMultiFlowerNodes(basePoints: basePoints, settings: settings)
+        guard !preparedNodes.isEmpty else { return }
+        let validIndex = min(max(startIndex, 0), preparedNodes.count - 1)
+        let firstCoord = (preparedNodes[validIndex].lat, preparedNodes[validIndex].lng)
+
+        ensureHandshakeVerified(actionName: "繞圈種花", targetCoord: firstCoord) { [weak self] in
             guard let self = self else { return }
             self.originalBasePoints = basePoints
             self.flowerSettings = settings
-            self.routePoints = FlowerPlantingEngine.generateMultiFlowerNodes(basePoints: basePoints, settings: settings)
+            self.routePoints = preparedNodes
             self.activeRouteName = name
             self.routeLoopTarget = loops
             self.routeCurrentLoop = max(startLoop, 0)
             self.executionMode = 1
 
-            let validIndex = min(max(startIndex, 0), self.routePoints.count - 1)
+            self.engineQueue.sync {
+                self.syncEngineCoords(lat: firstCoord.0, lng: firstCoord.1, index: validIndex, loop: max(startLoop, 0), cooldown: 0)
+                self.waitAccumulatedMs = 0.0
+                self.isFinishingRoute = false
+                self.lastTickTime = Date().timeIntervalSinceReferenceDate
+            }
             self.currentRouteIndex = validIndex
-            self.currentLat = self.routePoints[validIndex].lat
-            self.currentLng = self.routePoints[validIndex].lng
-            self.syncEngineCoords(lat: self.routePoints[validIndex].lat, lng: self.routePoints[validIndex].lng, index: validIndex, loop: max(startLoop, 0), cooldown: 0)
+            self.currentLat = firstCoord.0
+            self.currentLng = firstCoord.1
             self.isRoutePaused = false
             self.cooldownRemainingSec = 0
-            self.waitAccumulatedMs = 0.0
 
-            self.pushCurrentLocation()
+            self.pushCurrentLocation(lat: firstCoord.0, lng: firstCoord.1)
             self.ensureEngineRunning()
             SavedDatabaseStore.shared.useRoute(name: name)
             SavedDatabaseStore.shared.addFlowerRouteHistory(name: name, basePoints: basePoints, loops: loops, settings: settings)
@@ -345,26 +379,34 @@ public final class AutoFarmSession: ObservableObject {
     /// 啟動跳收果實
     public func startFruitRoute(name: String, basePoints: [RouteNode], loops: Int, walkDistance: Double = 80.0, startLoop: Int = 0, startIndex: Int = 0) {
         guard !basePoints.isEmpty else { return }
-        ensureHandshakeVerified(actionName: "跳收果實") { [weak self] in
+        let preparedNodes = FruitHarvestEngine.prepareFruitNodes(basePoints: basePoints, walkDistanceMeters: walkDistance)
+        guard !preparedNodes.isEmpty else { return }
+        let validIndex = min(max(startIndex, 0), preparedNodes.count - 1)
+        let firstCoord = (preparedNodes[validIndex].lat, preparedNodes[validIndex].lng)
+
+        ensureHandshakeVerified(actionName: "跳收果實", targetCoord: firstCoord) { [weak self] in
             guard let self = self else { return }
             self.originalBasePoints = basePoints
             self.fruitWalkDistance = walkDistance
-            self.routePoints = FruitHarvestEngine.prepareFruitNodes(basePoints: basePoints, walkDistanceMeters: walkDistance)
+            self.routePoints = preparedNodes
             self.activeRouteName = name
             self.routeLoopTarget = loops
             self.routeCurrentLoop = max(startLoop, 0)
             self.executionMode = 2
 
-            let validIndex = min(max(startIndex, 0), self.routePoints.count - 1)
+            self.engineQueue.sync {
+                self.syncEngineCoords(lat: firstCoord.0, lng: firstCoord.1, index: validIndex, loop: max(startLoop, 0), cooldown: 0)
+                self.waitAccumulatedMs = 0.0
+                self.isFinishingRoute = false
+                self.lastTickTime = Date().timeIntervalSinceReferenceDate
+            }
             self.currentRouteIndex = validIndex
-            self.currentLat = self.routePoints[validIndex].lat
-            self.currentLng = self.routePoints[validIndex].lng
-            self.syncEngineCoords(lat: self.routePoints[validIndex].lat, lng: self.routePoints[validIndex].lng, index: validIndex, loop: max(startLoop, 0), cooldown: 0)
+            self.currentLat = firstCoord.0
+            self.currentLng = firstCoord.1
             self.isRoutePaused = false
             self.cooldownRemainingSec = 0
-            self.waitAccumulatedMs = 0.0
 
-            self.pushCurrentLocation()
+            self.pushCurrentLocation(lat: firstCoord.0, lng: firstCoord.1)
             self.ensureEngineRunning()
             SavedDatabaseStore.shared.useRoute(name: name)
             SavedDatabaseStore.shared.addFruitRouteHistory(name: name, basePoints: basePoints, loops: loops, walkDistance: walkDistance)
@@ -374,30 +416,38 @@ public final class AutoFarmSession: ObservableObject {
 
     /// 啟動獨立同心圓種花
     public func startConcentricFlower(centerLat: Double, centerLng: Double, radius: Double, step: Double, mode: ConcentricMode) {
-        ensureHandshakeVerified(actionName: "同心圓種花") { [weak self] in
+        let nodes = FlowerPlantingEngine.generateConcentricRoute(
+            centerLat: centerLat,
+            centerLng: centerLng,
+            targetRadiusM: radius,
+            stepWidthM: step,
+            mode: mode
+        )
+        guard !nodes.isEmpty else { return }
+        let firstCoord = (nodes[0].lat, nodes[0].lng)
+
+        ensureHandshakeVerified(actionName: "同心圓種花", targetCoord: firstCoord) { [weak self] in
             guard let self = self else { return }
-            let nodes = FlowerPlantingEngine.generateConcentricRoute(
-                centerLat: centerLat,
-                centerLng: centerLng,
-                targetRadiusM: radius,
-                stepWidthM: step,
-                mode: mode
-            )
-            guard !nodes.isEmpty else { return }
             self.originalBasePoints = [RouteNode(lat: centerLat, lng: centerLng, label: "花苞中心")]
             self.routePoints = nodes
             self.activeRouteName = "同心圓種花"
             self.routeLoopTarget = 0 // 無限循環
             self.routeCurrentLoop = 0
             self.executionMode = 3
+
+            self.engineQueue.sync {
+                self.syncEngineCoords(lat: firstCoord.0, lng: firstCoord.1, index: 0, loop: 0, cooldown: 0)
+                self.waitAccumulatedMs = 0.0
+                self.isFinishingRoute = false
+                self.lastTickTime = Date().timeIntervalSinceReferenceDate
+            }
             self.currentRouteIndex = 0
-            self.currentLat = nodes[0].lat
-            self.currentLng = nodes[0].lng
-            self.syncEngineCoords(lat: nodes[0].lat, lng: nodes[0].lng, index: 0, loop: 0, cooldown: 0)
+            self.currentLat = firstCoord.0
+            self.currentLng = firstCoord.1
             self.isRoutePaused = false
             self.cooldownRemainingSec = 0
 
-            self.pushCurrentLocation()
+            self.pushCurrentLocation(lat: firstCoord.0, lng: firstCoord.1)
             self.ensureEngineRunning()
             SavedDatabaseStore.shared.addConcentricRouteHistory(centerLat: centerLat, centerLng: centerLng, radius: radius, step: step, mode: mode)
             self.showToast("已啟動同心圓種花 (\(nodes.count) 點，無限循環)")
@@ -441,16 +491,24 @@ public final class AutoFarmSession: ObservableObject {
     /// 暫停 / 繼續切換 (方案 A: 若有臨時瞬移插隊，按繼續自動瞬移回離開點接續巡航)
     public func toggleRoutePause() {
         if self.isRoutePaused {
-            ensureHandshakeVerified(actionName: "繼續巡航") { [weak self] in
+            let resumeTarget: (lat: Double, lng: Double)? = detourDepartureCoord.map { ($0.latitude, $0.longitude) }
+                ?? (routePoints.indices.contains(currentRouteIndex) ? (routePoints[currentRouteIndex].lat, routePoints[currentRouteIndex].lng) : nil)
+            ensureHandshakeVerified(actionName: "繼續巡航", targetCoord: resumeTarget) { [weak self] in
                 guard let self = self else { return }
+                self.engineQueue.sync {
+                    self.lastTickTime = Date().timeIntervalSinceReferenceDate
+                    self.isFinishingRoute = false
+                    if let departure = self.detourDepartureCoord {
+                        self.syncEngineCoords(lat: departure.latitude, lng: departure.longitude)
+                    }
+                }
                 self.isRoutePaused = false
                 // 如果之前有臨時瞬移插隊，瞬移回剛才離開點接續
                 if let departure = self.detourDepartureCoord {
                     self.currentLat = departure.latitude
                     self.currentLng = departure.longitude
-                    self.syncEngineCoords(lat: departure.latitude, lng: departure.longitude)
                     self.detourDepartureCoord = nil
-                    self.pushCurrentLocation()
+                    self.pushCurrentLocation(lat: departure.latitude, lng: departure.longitude)
                     self.showToast("已返回離開點，繼續巡航路線")
                 } else {
                     self.showToast("路線繼續執行")
@@ -459,7 +517,10 @@ public final class AutoFarmSession: ObservableObject {
             }
         } else {
             self.isRoutePaused = true
-            self.waitAccumulatedMs = 0.0
+            self.engineQueue.sync {
+                self.waitAccumulatedMs = 0.0
+                self.engineCooldownSec = 0
+            }
             self.cooldownRemainingSec = 0
             showToast("路線已暫停")
         }
@@ -468,66 +529,72 @@ public final class AutoFarmSession: ObservableObject {
     /// 跳至上一航點 / 上一朵花
     public func prevRoutePoint() {
         guard !routePoints.isEmpty else { return }
-        if executionMode == 1 { // 種花模式：以花苞基準點為單位切換
-            let total = max(displayWaypoints.count, 1)
+        if !displayWaypoints.isEmpty && executionMode != 3 {
+            let total = displayWaypoints.count
             let oldIdx = currentDisplayIndex
-            let prevDisplayIdx = (currentDisplayIndex - 1 + total) % total
-            jumpToWaypoint(index: prevDisplayIdx)
-            showToast("已跳至第 \(prevDisplayIdx + 1) / \(total) 朵花")
-            postWaypointNotification(from: oldIdx + 1, to: prevDisplayIdx + 1, total: total, label: "朵花")
-        } else if !originalBasePoints.isEmpty && routePoints.count > originalBasePoints.count {
-            let total = originalBasePoints.count
-            let oldIdx = currentDisplayIndex
-            let prevDisplayIdx = (currentDisplayIndex - 1 + total) % total
-            jumpToWaypoint(index: prevDisplayIdx)
-            showToast("已跳至第 \(prevDisplayIdx + 1) / \(total) 航點")
-            postWaypointNotification(from: oldIdx + 1, to: prevDisplayIdx + 1, total: total, label: "航點")
+            let prevDisplayIdx = (oldIdx - 1 + total) % total
+            let unitLabel = (executionMode == 1) ? "朵花" : "航點"
+            jumpToWaypoint(index: prevDisplayIdx, showDefaultToast: false)
+            showToast("已跳至第 \(prevDisplayIdx + 1) / \(total) \(unitLabel)")
+            postWaypointNotification(from: oldIdx + 1, to: prevDisplayIdx + 1, total: total, label: unitLabel)
         } else {
             let total = routePoints.count
             let oldIdx = currentRouteIndex
-            self.currentRouteIndex = (self.currentRouteIndex - 1 + total) % total
-            let prev = routePoints[self.currentRouteIndex]
-            self.currentLat = prev.lat
-            self.currentLng = prev.lng
-            self.syncEngineCoords(lat: prev.lat, lng: prev.lng, index: self.currentRouteIndex, cooldown: prev.waitTimeSec)
-            self.cooldownRemainingSec = prev.waitTimeSec
-            self.waitAccumulatedMs = 0.0
-            pushCurrentLocation(lat: prev.lat, lng: prev.lng)
-            showToast("已手動跳至第 \(self.currentRouteIndex + 1) 點")
-            postWaypointNotification(from: oldIdx + 1, to: self.currentRouteIndex + 1, total: total, label: "航點")
+            let targetIdx = (currentRouteIndex - 1 + total) % total
+            let prev = routePoints[targetIdx]
+            ensureHandshakeVerified(actionName: "跳轉上一點", targetCoord: (prev.lat, prev.lng)) { [weak self] in
+                guard let self = self else { return }
+                self.engineQueue.sync {
+                    self.syncEngineCoords(lat: prev.lat, lng: prev.lng, index: targetIdx, cooldown: prev.waitTimeSec)
+                    self.waitAccumulatedMs = 0.0
+                    self.isFinishingRoute = false
+                    self.lastTickTime = Date().timeIntervalSinceReferenceDate
+                }
+                self.currentRouteIndex = targetIdx
+                self.currentLat = prev.lat
+                self.currentLng = prev.lng
+                self.cooldownRemainingSec = prev.waitTimeSec
+                self.pushCurrentLocation(lat: prev.lat, lng: prev.lng)
+                self.ensureEngineRunning()
+                self.showToast("已手動跳至第 \(targetIdx + 1) 點")
+                self.postWaypointNotification(from: oldIdx + 1, to: targetIdx + 1, total: total, label: "航點")
+            }
         }
     }
 
     /// 跳至下一航點 / 下一朵花
     public func nextRoutePoint() {
         guard !routePoints.isEmpty else { return }
-        if executionMode == 1 { // 種花模式：以花苞基準點為單位切換
-            let total = max(displayWaypoints.count, 1)
+        if !displayWaypoints.isEmpty && executionMode != 3 {
+            let total = displayWaypoints.count
             let oldIdx = currentDisplayIndex
-            let nextDisplayIdx = (currentDisplayIndex + 1) % total
-            jumpToWaypoint(index: nextDisplayIdx)
-            showToast("已跳至第 \(nextDisplayIdx + 1) / \(total) 朵花")
-            postWaypointNotification(from: oldIdx + 1, to: nextDisplayIdx + 1, total: total, label: "朵花")
-        } else if !originalBasePoints.isEmpty && routePoints.count > originalBasePoints.count {
-            let total = originalBasePoints.count
-            let oldIdx = currentDisplayIndex
-            let nextDisplayIdx = (currentDisplayIndex + 1) % total
-            jumpToWaypoint(index: nextDisplayIdx)
-            showToast("已跳至第 \(nextDisplayIdx + 1) / \(total) 航點")
-            postWaypointNotification(from: oldIdx + 1, to: nextDisplayIdx + 1, total: total, label: "航點")
+            let nextDisplayIdx = (oldIdx + 1) % total
+            let unitLabel = (executionMode == 1) ? "朵花" : "航點"
+            jumpToWaypoint(index: nextDisplayIdx, showDefaultToast: false)
+            showToast("已跳至第 \(nextDisplayIdx + 1) / \(total) \(unitLabel)")
+            postWaypointNotification(from: oldIdx + 1, to: nextDisplayIdx + 1, total: total, label: unitLabel)
         } else {
             let total = routePoints.count
             let oldIdx = currentRouteIndex
-            self.currentRouteIndex = (self.currentRouteIndex + 1) % total
-            let next = routePoints[self.currentRouteIndex]
-            self.currentLat = next.lat
-            self.currentLng = next.lng
-            self.syncEngineCoords(lat: next.lat, lng: next.lng, index: self.currentRouteIndex, cooldown: next.waitTimeSec)
-            self.cooldownRemainingSec = next.waitTimeSec
-            self.waitAccumulatedMs = 0.0
-            pushCurrentLocation(lat: next.lat, lng: next.lng)
-            showToast("已手動跳至第 \(self.currentRouteIndex + 1) 點")
-            postWaypointNotification(from: oldIdx + 1, to: self.currentRouteIndex + 1, total: total, label: "航點")
+            let targetIdx = (currentRouteIndex + 1) % total
+            let next = routePoints[targetIdx]
+            ensureHandshakeVerified(actionName: "跳轉下一點", targetCoord: (next.lat, next.lng)) { [weak self] in
+                guard let self = self else { return }
+                self.engineQueue.sync {
+                    self.syncEngineCoords(lat: next.lat, lng: next.lng, index: targetIdx, cooldown: next.waitTimeSec)
+                    self.waitAccumulatedMs = 0.0
+                    self.isFinishingRoute = false
+                    self.lastTickTime = Date().timeIntervalSinceReferenceDate
+                }
+                self.currentRouteIndex = targetIdx
+                self.currentLat = next.lat
+                self.currentLng = next.lng
+                self.cooldownRemainingSec = next.waitTimeSec
+                self.pushCurrentLocation(lat: next.lat, lng: next.lng)
+                self.ensureEngineRunning()
+                self.showToast("已手動跳至第 \(targetIdx + 1) 點")
+                self.postWaypointNotification(from: oldIdx + 1, to: targetIdx + 1, total: total, label: "航點")
+            }
         }
     }
 
@@ -548,56 +615,78 @@ public final class AutoFarmSession: ObservableObject {
         jumpToWaypoint(index: displayIndex - 1)
     }
 
-    /// 跳轉至指定基準航點開始運行 (點擊數字球時觸發)
-    public func jumpToWaypoint(index: Int) {
-        ensureHandshakeVerified(actionName: "跳點巡航") { [weak self] in
-            guard let self = self else { return }
-            let validIdx = min(max(index, 0), max(self.displayWaypoints.count - 1, 0))
-            var targetLat = self.currentLat
-            var targetLng = self.currentLng
-            var targetNodeIdx = self.currentRouteIndex
+    /// 依顯示索引解析實際路線節點與座標 (保留種花當前內外圈、避免閉合路線整數截斷)
+    private func resolveTargetWaypoint(validIdx: Int) -> (nodeIdx: Int, lat: Double, lng: Double) {
+        var targetLat = self.currentLat
+        var targetLng = self.currentLng
+        var targetNodeIdx = self.currentRouteIndex
 
-            if self.executionMode == 1 { // 種花模式：尋找對應 flowerIndex 的第一個節點
-                let targetFlowerNum = validIdx + 1
-                if let nodeIdx = self.routePoints.firstIndex(where: { $0.flowerIndex == targetFlowerNum }) {
-                    targetNodeIdx = nodeIdx
-                    targetLat = self.routePoints[nodeIdx].lat
-                    targetLng = self.routePoints[nodeIdx].lng
-                } else if validIdx < self.displayWaypoints.count {
-                    let node = self.displayWaypoints[validIdx]
-                    targetLat = node.lat
-                    targetLng = node.lng
-                }
-            } else if !self.originalBasePoints.isEmpty && self.routePoints.count > self.originalBasePoints.count {
-                let ratio = Double(validIdx) / Double(self.originalBasePoints.count)
-                let nodeIdx = min(Int(ratio * Double(self.routePoints.count)), max(self.routePoints.count - 1, 0))
+        if self.executionMode == 1 {
+            let targetFlowerNum = validIdx + 1
+            let currentPass = (self.routePoints.indices.contains(self.currentRouteIndex) ? self.routePoints[self.currentRouteIndex].lapIndex : nil) ?? 1
+            if let nodeIdx = self.routePoints.firstIndex(where: { $0.flowerIndex == targetFlowerNum && ($0.lapIndex ?? 1) == currentPass })
+                ?? self.routePoints.firstIndex(where: { $0.flowerIndex == targetFlowerNum }) {
                 targetNodeIdx = nodeIdx
                 targetLat = self.routePoints[nodeIdx].lat
                 targetLng = self.routePoints[nodeIdx].lng
-            } else if validIdx < self.routePoints.count {
-                targetNodeIdx = validIdx
-                targetLat = self.routePoints[validIdx].lat
-                targetLng = self.routePoints[validIdx].lng
+            } else if validIdx < self.displayWaypoints.count {
+                let node = self.displayWaypoints[validIdx]
+                targetLat = node.lat
+                targetLng = node.lng
             }
+        } else if self.executionMode == 2 {
+            let targetFruitNum = validIdx + 1
+            if let nodeIdx = self.routePoints.firstIndex(where: { $0.fruitIndex == targetFruitNum }) {
+                targetNodeIdx = nodeIdx
+                targetLat = self.routePoints[nodeIdx].lat
+                targetLng = self.routePoints[nodeIdx].lng
+            } else if validIdx < self.displayWaypoints.count {
+                let node = self.displayWaypoints[validIdx]
+                targetLat = node.lat
+                targetLng = node.lng
+            }
+        } else if validIdx < self.routePoints.count {
+            targetNodeIdx = validIdx
+            targetLat = self.routePoints[validIdx].lat
+            targetLng = self.routePoints[validIdx].lng
+        } else if validIdx < self.displayWaypoints.count {
+            let node = self.displayWaypoints[validIdx]
+            targetLat = node.lat
+            targetLng = node.lng
+        }
+        return (targetNodeIdx, targetLat, targetLng)
+    }
+
+    /// 跳轉至指定基準航點開始運行 (點擊數字球、上下點或輸入跳點時觸發)
+    public func jumpToWaypoint(index: Int, showDefaultToast: Bool = true) {
+        guard !self.routePoints.isEmpty else { return }
+        let validIdx = min(max(index, 0), max(self.displayWaypoints.count - 1, 0))
+        let resolvedPreview = resolveTargetWaypoint(validIdx: validIdx)
+
+        ensureHandshakeVerified(actionName: "跳點巡航", targetCoord: (resolvedPreview.lat, resolvedPreview.lng)) { [weak self] in
+            guard let self = self else { return }
+            let finalIdx = min(max(index, 0), max(self.displayWaypoints.count - 1, 0))
+            let resolved = self.resolveTargetWaypoint(validIdx: finalIdx)
 
             // 原子化同步至引擎背景線程，杜絕任何時間差與舊位置覆蓋
             self.engineQueue.sync {
-                self.syncEngineCoords(lat: targetLat, lng: targetLng, index: targetNodeIdx, cooldown: 0)
+                self.syncEngineCoords(lat: resolved.lat, lng: resolved.lng, index: resolved.nodeIdx, cooldown: 0)
                 self.waitAccumulatedMs = 0.0
-                self.cooldownRemainingSec = 0
+                self.isFinishingRoute = false
                 self.lastTickTime = Date().timeIntervalSinceReferenceDate
             }
 
-            self.currentLat = targetLat
-            self.currentLng = targetLng
-            self.currentRouteIndex = targetNodeIdx
+            self.currentLat = resolved.lat
+            self.currentLng = resolved.lng
+            self.currentRouteIndex = resolved.nodeIdx
             self.cooldownRemainingSec = 0
-            self.waitAccumulatedMs = 0.0
             self.isRoutePaused = false // 從此點開始運行，保持自動巡航
-            self.pushCurrentLocation(lat: targetLat, lng: targetLng)
+            self.pushCurrentLocation(lat: resolved.lat, lng: resolved.lng)
             self.ensureEngineRunning()
             self.autoSaveCurrentProgress()
-            self.showToast("已從第 \(validIdx + 1) 個航點開始巡航")
+            if showDefaultToast {
+                self.showToast("已從第 \(finalIdx + 1) 個航點開始巡航")
+            }
         }
     }
 
@@ -617,13 +706,23 @@ public final class AutoFarmSession: ObservableObject {
             if currentRouteIndex >= routePoints.count {
                 currentRouteIndex = max(routePoints.count - 1, 0)
             }
+            let clampedIdx = self.currentRouteIndex
+            self.engineQueue.sync {
+                self.engineRouteIndex = clampedIdx
+                self.pendingLoopTeleportWaitSec = 0
+            }
             autoSaveCurrentProgress()
             self.cameraRouteBoundsTrigger += 1
             showToast("已刪除航點【\(removed.label ?? "點位 \(index + 1)")】")
         } else if index < routePoints.count {
-            let removed = routePoints.remove(at: index)
+            routePoints.remove(at: index)
             if currentRouteIndex >= routePoints.count {
                 currentRouteIndex = max(routePoints.count - 1, 0)
+            }
+            let clampedIdx = self.currentRouteIndex
+            self.engineQueue.sync {
+                self.engineRouteIndex = clampedIdx
+                self.pendingLoopTeleportWaitSec = 0
             }
             autoSaveCurrentProgress()
             self.cameraRouteBoundsTrigger += 1
@@ -671,7 +770,7 @@ public final class AutoFarmSession: ObservableObject {
             return
         }
 
-        ensureHandshakeVerified(actionName: "路線幾何中心") { [weak self] in
+        ensureHandshakeVerified(actionName: "路線幾何中心", targetCoord: (center.lat, center.lng)) { [weak self] in
             guard let self = self else { return }
             // 1. 自動暫停路線
             if !self.isRoutePaused {
@@ -679,10 +778,14 @@ public final class AutoFarmSession: ObservableObject {
             }
 
             // 2. 瞬移至幾何中心點
+            self.engineQueue.sync {
+                self.syncEngineCoords(lat: center.lat, lng: center.lng)
+                self.waitAccumulatedMs = 0.0
+            }
             self.currentLat = center.lat
             self.currentLng = center.lng
-            self.syncEngineCoords(lat: center.lat, lng: center.lng)
-            self.pushCurrentLocation()
+            self.pushCurrentLocation(lat: center.lat, lng: center.lng)
+            self.ensureEngineRunning()
             self.showToast("已定位至【\(self.activeRouteName)】幾何中心 (已暫停路線)")
         }
     }
@@ -698,7 +801,7 @@ public final class AutoFarmSession: ObservableObject {
             currentLoop: routeCurrentLoop,
             loopTarget: routeLoopTarget,
             currentRouteIndex: currentRouteIndex,
-            totalPoints: routePoints.count,
+            totalPoints: originalBasePoints.isEmpty ? routePoints.count : originalBasePoints.count,
             savedTimestamp: Int64(Date().timeIntervalSince1970 * 1000),
             routePoints: routePoints,
             basePoints: originalBasePoints,
@@ -708,13 +811,18 @@ public final class AutoFarmSession: ObservableObject {
             interruptedLng: engineLng != 0 ? engineLng : currentLng
         )
         RouteProgressStore.saveProgress(progress)
-        showToast("已暫存【\(progress.routeName)】進度：第 \(progress.currentLoop + 1) 圈 第 \(progress.currentRouteIndex)/\(progress.totalPoints) 點")
-        stopRoute()
+        let dp = progress.displayProgressPoint
+        showToast("已暫存【\(progress.routeName)】進度：第 \(progress.currentLoop + 1) 圈 第 \(dp.current)/\(dp.total) 點")
+        stopRoute(keepSavedProgress: true, customToast: nil)
     }
 
     /// 恢復暫存進度
     public func resumeProgress(_ progress: RouteProgress) {
-        ensureHandshakeVerified(actionName: "接續進度") { [weak self] in
+        let validIndexPreview = min(max(progress.currentRouteIndex, 0), max(progress.routePoints.count - 1, 0))
+        let resumeLat = progress.interruptedLat ?? (progress.routePoints.indices.contains(validIndexPreview) ? progress.routePoints[validIndexPreview].lat : self.currentLat)
+        let resumeLng = progress.interruptedLng ?? (progress.routePoints.indices.contains(validIndexPreview) ? progress.routePoints[validIndexPreview].lng : self.currentLng)
+
+        ensureHandshakeVerified(actionName: "接續進度", targetCoord: (resumeLat, resumeLng)) { [weak self] in
             guard let self = self else { return }
             RouteProgressStore.clearProgress(for: progress.routeName)
             RouteProgressStore.clearAll()
@@ -729,14 +837,10 @@ public final class AutoFarmSession: ObservableObject {
             let validIndex = min(max(progress.currentRouteIndex, 0), max(self.routePoints.count - 1, 0))
             self.currentRouteIndex = validIndex
 
-            // 優先恢復中斷時精確座標，若無則降級至目標航點座標
-            let resumeLat = progress.interruptedLat ?? (self.routePoints.indices.contains(validIndex) ? self.routePoints[validIndex].lat : self.currentLat)
-            let resumeLng = progress.interruptedLng ?? (self.routePoints.indices.contains(validIndex) ? self.routePoints[validIndex].lng : self.currentLng)
-
             self.engineQueue.sync {
                 self.syncEngineCoords(lat: resumeLat, lng: resumeLng, index: validIndex, loop: progress.currentLoop, cooldown: 0)
                 self.waitAccumulatedMs = 0.0
-                self.cooldownRemainingSec = 0
+                self.isFinishingRoute = false
                 self.lastTickTime = Date().timeIntervalSinceReferenceDate
             }
 
@@ -744,7 +848,6 @@ public final class AutoFarmSession: ObservableObject {
             self.currentLng = resumeLng
             self.isRoutePaused = false
             self.cooldownRemainingSec = 0
-            self.waitAccumulatedMs = 0.0
 
             self.pushCurrentLocation(lat: resumeLat, lng: resumeLng)
             self.ensureEngineRunning()
@@ -753,7 +856,7 @@ public final class AutoFarmSession: ObservableObject {
     }
 
     /// 停止路線 (僅停止自動行進，不解除虛擬定位，角色維持在當前座標)
-    public func stopRoute() {
+    public func stopRoute(keepSavedProgress: Bool = false, customToast: String? = "已停止路線 (維持當前虛擬位置)") {
         // 檢查是否處於未開花卡位狀態，主動詢問釋放花田
         if let card = FlowerStationManager.shared.activeCard, !card.isCountdownStarted {
             DispatchQueue.main.async {
@@ -762,22 +865,34 @@ public final class AutoFarmSession: ObservableObject {
             }
         }
 
+        if !keepSavedProgress {
+            RouteProgressStore.clearAll()
+        }
+
         self.routePoints = []
         self.originalBasePoints = []
         self.currentRouteIndex = 0
         self.isRoutePaused = true
         self.activeRouteName = "無路線"
         self.cooldownRemainingSec = 0
-        self.waitAccumulatedMs = 0.0
         self.etaString = "--:--"
         self.detourDepartureCoord = nil
+        self.engineQueue.sync {
+            self.engineRouteIndex = 0
+            self.engineCooldownSec = 0
+            self.pendingLoopTeleportWaitSec = 0
+            self.waitAccumulatedMs = 0.0
+            self.isFinishingRoute = false
+        }
         VolumeButtonManager.shared.restoreExactVolumeOnRouteStop()
-        showToast("已停止路線 (維持當前虛擬位置)")
+        if let msg = customToast, !msg.isEmpty {
+            showToast(msg)
+        }
     }
 
     /// 停止虛擬定位模擬 (徹底停止 DVT，重置 locationd，整機還原真實 GPS 並自動置中真實位置)
     public func stopMocking() {
-        stopRoute()
+        stopRoute(keepSavedProgress: false, customToast: nil)
         engineTimer?.cancel()
         engineTimer = nil
         _ = LocationEngine.clear(pairingPath: pairingFilePath, deviceIP: deviceIP)
@@ -790,9 +905,11 @@ public final class AutoFarmSession: ObservableObject {
 
         RealLocationWatcher.shared.requestRealLocation { [weak self] coord in
             guard let self = self else { return }
+            self.engineQueue.sync {
+                self.syncEngineCoords(lat: coord.latitude, lng: coord.longitude, index: 0, loop: 0, cooldown: 0)
+            }
             self.currentLat = coord.latitude
             self.currentLng = coord.longitude
-            self.syncEngineCoords(lat: coord.latitude, lng: coord.longitude)
             self.centerCameraOnCurrentLocation()
         }
 
@@ -805,7 +922,7 @@ public final class AutoFarmSession: ObservableObject {
     }
 
     public func teleport(to lat: Double, lng: Double, label: String = "") {
-        ensureHandshakeVerified(actionName: "瞬移定位") { [weak self] in
+        ensureHandshakeVerified(actionName: "瞬移定位", targetCoord: (lat, lng)) { [weak self] in
             guard let self = self else { return }
             // 若當前有排程路線且尚未記錄過插隊中斷點
             if !self.routePoints.isEmpty {
@@ -869,9 +986,12 @@ public final class AutoFarmSession: ObservableObject {
 
     // MARK: - Low-Level Loop & DVT Push
 
-    private func ensureEngineRunning() {
+    public func ensureEngineRunning() {
         SilentAudioKeepAlive.shared.start()
         BackgroundKeepAlive.shared.start()
+        if !routePoints.isEmpty && !isRoutePaused {
+            VolumeButtonManager.shared.prepareForActiveRoute()
+        }
 
         if engineTimer == nil {
             lastTickTime = Date().timeIntervalSinceReferenceDate
@@ -887,8 +1007,16 @@ public final class AutoFarmSession: ObservableObject {
 
     private func engineTick() {
         let now = Date().timeIntervalSinceReferenceDate
-        let deltaSec = now - lastTickTime
+        let deltaSec = min(max(now - lastTickTime, 0.0), 1.0)
         lastTickTime = now
+
+        let pointsSnapshot = self.routePoints
+        let modeSnapshot = self.executionMode
+        let loopModeSnapshot = self.loopMode
+        let loopTargetSnapshot = self.routeLoopTarget
+        let pausedSnapshot = self.isRoutePaused
+        let joyIntensity = self.joystickIntensity
+        let joyAngle = self.joystickAngle
 
         var isMoving = false
         var nextLat = engineLat
@@ -896,82 +1024,63 @@ public final class AutoFarmSession: ObservableObject {
         var nextCooldown = engineCooldownSec
         var nextIndex = engineRouteIndex
         var nextLoop = engineCurrentLoop
-        var shouldPause = isRoutePaused
+        var shouldPause = pausedSnapshot
         var updatedWaitAccumMs = waitAccumulatedMs
+        var didCompleteFiniteRoute = false
 
         let stepDistMeters = (speedKmh / 3.6) * deltaSec
 
         // 1. 處理手動虛擬方向盤
-        if joystickIntensity > 0 {
-            let moveDist = stepDistMeters * joystickIntensity
-            let dest = EngineMath.moveLocation(lat: nextLat, lng: nextLng, distanceMeters: moveDist, bearingDegrees: joystickAngle)
+        if joyIntensity > 0 {
+            let moveDist = stepDistMeters * joyIntensity
+            let dest = EngineMath.moveLocation(lat: nextLat, lng: nextLng, distanceMeters: moveDist, bearingDegrees: joyAngle)
             nextLat = dest.lat
             nextLng = dest.lng
             isMoving = true
         }
         // 2. 處理自動路線循跡
-        else if !routePoints.isEmpty && !isRoutePaused {
-            if nextIndex >= routePoints.count {
-                nextIndex = max(0, routePoints.count - 1)
+        else if !pointsSnapshot.isEmpty && !pausedSnapshot && !isFinishingRoute {
+            if pendingLoopTeleportWaitSec > 0 {
+                // 換圈瞬移至起點後的冷卻倒數（例如跳收果實最後一顆跳回第 1 顆南端）
+                let first = pointsSnapshot[0]
+                nextLat = first.lat
+                nextLng = first.lng
+                let targetWaitMs = Double(pendingLoopTeleportWaitSec * 1000)
+                if updatedWaitAccumMs < targetWaitMs {
+                    let remaining = Int(ceil((targetWaitMs - updatedWaitAccumMs) / 1000.0))
+                    nextCooldown = max(remaining, 1)
+                    updatedWaitAccumMs += (deltaSec * 1000.0)
+                } else {
+                    pendingLoopTeleportWaitSec = 0
+                    updatedWaitAccumMs = 0.0
+                    nextCooldown = 0
+                    nextIndex = pointsSnapshot.count > 1 ? 1 : 0
+                }
+            } else if nextIndex >= pointsSnapshot.count {
+                nextIndex = max(0, pointsSnapshot.count - 1)
                 shouldPause = true
             } else {
-                let target = routePoints[nextIndex]
+                let target = pointsSnapshot[nextIndex]
                 if target.lapIndex == 2 {
-                    FlowerStationManager.shared.triggerLoop2Countdown()
+                    DispatchQueue.main.async {
+                        FlowerStationManager.shared.triggerLoop2Countdown()
+                    }
                 }
 
+                var arrivedCurrentNode = false
                 if target.isTeleport {
+                    if nextLat != target.lat || nextLng != target.lng {
+                        isMoving = true
+                    }
                     nextLat = target.lat
                     nextLng = target.lng
-                    let targetWaitMs = Double(target.waitTimeSec * 1000)
-
-                    if targetWaitMs > 0 && updatedWaitAccumMs < targetWaitMs {
-                        let remaining = Int(ceil((targetWaitMs - updatedWaitAccumMs) / 1000.0))
-                        nextCooldown = max(remaining, 1)
-                        updatedWaitAccumMs += (deltaSec * 1000.0)
-                    } else {
-                        nextCooldown = 0
-                        updatedWaitAccumMs = 0.0
-                        nextIndex += 1
-                        if nextIndex >= routePoints.count {
-                            let shouldLoop = (routeLoopTarget == 0) || (nextLoop < routeLoopTarget - 1)
-                            if shouldLoop {
-                                nextLoop += 1
-                                nextIndex = 0
-                            } else {
-                                shouldPause = true
-                            }
-                        }
-                    }
+                    arrivedCurrentNode = true
                 } else {
                     let distToTarget = EngineMath.getDistance(lat1: nextLat, lon1: nextLng, lat2: target.lat, lon2: target.lng)
-
                     if distToTarget <= stepDistMeters {
                         nextLat = target.lat
                         nextLng = target.lng
-                        let targetWaitMs = Double(target.waitTimeSec * 1000)
-
-                        if targetWaitMs > 0 && updatedWaitAccumMs < targetWaitMs {
-                            let remaining = Int(ceil((targetWaitMs - updatedWaitAccumMs) / 1000.0))
-                            nextCooldown = max(remaining, 1)
-                            updatedWaitAccumMs += (deltaSec * 1000.0)
-                        } else {
-                            nextCooldown = 0
-                            updatedWaitAccumMs = 0.0
-                            nextIndex += 1
-                            if nextIndex >= routePoints.count {
-                                let shouldLoop = (routeLoopTarget == 0) || (nextLoop < routeLoopTarget - 1)
-                                if shouldLoop {
-                                    nextLoop += 1
-                                    nextIndex = 0
-                                    if nextLoop == 1 {
-                                        FlowerStationManager.shared.triggerLoop2Countdown()
-                                    }
-                                } else {
-                                    shouldPause = true
-                                }
-                            }
-                        }
+                        arrivedCurrentNode = true
                     } else {
                         nextCooldown = 0
                         let bearing = EngineMath.getBearing(lat1: nextLat, lon1: nextLng, lat2: target.lat, lon2: target.lng)
@@ -979,6 +1088,71 @@ public final class AutoFarmSession: ObservableObject {
                         nextLat = dest.lat
                         nextLng = dest.lng
                         isMoving = true
+                    }
+                }
+
+                if arrivedCurrentNode {
+                    let targetWaitMs = Double(target.waitTimeSec * 1000)
+                    if targetWaitMs > 0 && updatedWaitAccumMs < targetWaitMs {
+                        let remaining = Int(ceil((targetWaitMs - updatedWaitAccumMs) / 1000.0))
+                        nextCooldown = max(remaining, 1)
+                        updatedWaitAccumMs += (deltaSec * 1000.0)
+                    } else {
+                        nextCooldown = 0
+                        updatedWaitAccumMs = 0.0
+                        if nextIndex + 1 < pointsSnapshot.count {
+                            nextIndex += 1
+                        } else {
+                            let shouldLoop = (loopTargetSnapshot == 0) || (nextLoop < loopTargetSnapshot - 1)
+                            if shouldLoop {
+                                nextLoop += 1
+                                if nextLoop == 1 {
+                                    FlowerStationManager.shared.triggerLoop2Countdown()
+                                }
+                                let first = pointsSnapshot[0]
+                                if modeSnapshot == 2 {
+                                    // 跳收果實換圈：直接瞬移回第 1 顆南端並依距離計算冷卻
+                                    let cdSec = FruitHarvestEngine.calculateLoopCooldown(
+                                        lastCoord: (nextLat, nextLng),
+                                        firstCoord: (first.lat, first.lng)
+                                    )
+                                    nextLat = first.lat
+                                    nextLng = first.lng
+                                    isMoving = true
+                                    if cdSec > 0 {
+                                        nextIndex = 0
+                                        pendingLoopTeleportWaitSec = cdSec
+                                        nextCooldown = cdSec
+                                        updatedWaitAccumMs = 0.0
+                                    } else {
+                                        nextIndex = pointsSnapshot.count > 1 ? 1 : 0
+                                    }
+                                } else if modeSnapshot == 0 && loopModeSnapshot == .teleportToStart {
+                                    // 直線跳回起點模式：瞬移回起點後直接往第 2 點前進
+                                    nextLat = first.lat
+                                    nextLng = first.lng
+                                    isMoving = true
+                                    if first.waitTimeSec > 0 {
+                                        nextIndex = 0
+                                        pendingLoopTeleportWaitSec = first.waitTimeSec
+                                        nextCooldown = first.waitTimeSec
+                                        updatedWaitAccumMs = 0.0
+                                    } else {
+                                        nextIndex = pointsSnapshot.count > 1 ? 1 : 0
+                                    }
+                                } else {
+                                    nextIndex = 0
+                                }
+                                let startedLoop = nextLoop + 1
+                                DispatchQueue.main.async {
+                                    self.showToast("開始第 \(startedLoop) 圈")
+                                }
+                            } else {
+                                shouldPause = true
+                                isFinishingRoute = true
+                                didCompleteFiniteRoute = true
+                            }
+                        }
                     }
                 }
             }
@@ -992,10 +1166,26 @@ public final class AutoFarmSession: ObservableObject {
         self.waitAccumulatedMs = updatedWaitAccumMs
 
         // 節流主執行緒 @Published 派發頻率至 2.5Hz (或在點位/圈數變化時即時派發)，杜絕每 100ms 觸發整頁重繪導致鍵盤輸入卡頓
-        let shouldUpdateUiCoords = (now - lastUiCoordDispatchTime >= 0.4) || (self.currentRouteIndex != nextIndex) || (self.routeCurrentLoop != nextLoop)
+        let shouldUpdateUiCoords = (now - lastUiCoordDispatchTime >= 0.4) || (self.currentRouteIndex != nextIndex) || (self.routeCurrentLoop != nextLoop) || didCompleteFiniteRoute
         if shouldUpdateUiCoords {
             lastUiCoordDispatchTime = now
+            let estimatedRemSec: Double? = !pointsSnapshot.isEmpty ? Self.estimateRemainingSeconds(
+                points: pointsSnapshot,
+                currentIndex: nextIndex,
+                currentLat: nextLat,
+                currentLng: nextLng,
+                speedKmh: speedKmh,
+                currentLoop: nextLoop,
+                loopTarget: loopTargetSnapshot,
+                waitAccumMs: updatedWaitAccumMs,
+                extraWaitSec: pendingLoopTeleportWaitSec
+            ) : nil
+
             DispatchQueue.main.async {
+                if didCompleteFiniteRoute {
+                    self.stopRoute(keepSavedProgress: false, customToast: "已完成所有目標圈數！")
+                    return
+                }
                 // 如果此時已經暫停且沒有在手動搖桿移動，杜絕用舊 tick 運算結果覆蓋當前瞬移的新座標
                 if self.isRoutePaused && !isMoving {
                     return
@@ -1005,6 +1195,12 @@ public final class AutoFarmSession: ObservableObject {
                 if self.cooldownRemainingSec != nextCooldown { self.cooldownRemainingSec = nextCooldown }
                 if self.currentRouteIndex != nextIndex { self.currentRouteIndex = nextIndex }
                 if self.routeCurrentLoop != nextLoop { self.routeCurrentLoop = nextLoop }
+                if let rem = estimatedRemSec {
+                    let etaText = Self.etaDateFormatter.string(from: Date().addingTimeInterval(rem))
+                    if self.etaString != etaText { self.etaString = etaText }
+                } else if self.etaString != "--:--" {
+                    self.etaString = "--:--"
+                }
                 if self.isRoutePaused != shouldPause {
                     self.isRoutePaused = shouldPause
                 }
@@ -1023,7 +1219,7 @@ public final class AutoFarmSession: ObservableObject {
         }
 
         // 定期自動保存最新巡航進度快照 (每 1.5 秒自動快照，杜絕使用者隨時滑掉 App 或閃退丟失中間步進)
-        if !routePoints.isEmpty && !isRoutePaused && (now - lastAutoSaveTime >= 1.5) {
+        if !didCompleteFiniteRoute && !pointsSnapshot.isEmpty && !pausedSnapshot && (now - lastAutoSaveTime >= 1.5) {
             lastAutoSaveTime = now
             DispatchQueue.main.async { [weak self] in
                 self?.autoSaveCurrentProgress()
@@ -1031,50 +1227,64 @@ public final class AutoFarmSession: ObservableObject {
         }
     }
 
-    private func advanceToNextWaypoint() {
-        self.currentRouteIndex += 1
-        autoSaveCurrentProgress()
-        if self.currentRouteIndex >= self.routePoints.count {
-            let shouldLoop = (self.routeLoopTarget == 0) || (self.routeCurrentLoop < self.routeLoopTarget - 1)
-            if shouldLoop {
-                self.routeCurrentLoop += 1
-                if self.routeCurrentLoop == 1 {
-                    FlowerStationManager.shared.triggerLoop2Countdown()
+    private static func estimateRemainingSeconds(
+        points: [RouteNode],
+        currentIndex: Int,
+        currentLat: Double,
+        currentLng: Double,
+        speedKmh: Double,
+        currentLoop: Int,
+        loopTarget: Int,
+        waitAccumMs: Double,
+        extraWaitSec: Int
+    ) -> Double {
+        guard !points.isEmpty else { return 0.0 }
+        let safeSpeedMps = max(speedKmh / 3.6, 0.1)
+        var remSec = 0.0
+
+        if extraWaitSec > 0 {
+            remSec += max(Double(extraWaitSec) - waitAccumMs / 1000.0, 0.0)
+            for i in 1..<points.count {
+                if !points[i].isTeleport {
+                    remSec += EngineMath.getDistance(lat1: points[i - 1].lat, lon1: points[i - 1].lng, lat2: points[i].lat, lon2: points[i].lng) / safeSpeedMps
                 }
-                if self.executionMode == 2 { // 果實循環
-                    if let first = self.routePoints.first {
-                        let cdSec = EngineMath.calculateCooldownSeconds(distanceMeters: EngineMath.getDistance(lat1: currentLat, lon1: currentLng, lat2: first.lat, lon2: first.lng))
-                        self.routePoints[0].waitTimeSec = cdSec
-                        self.routePoints[0].isTeleport = true
-                        self.currentRouteIndex = 0
-                        self.currentLat = first.lat
-                        self.currentLng = first.lng
-                        self.syncEngineCoords(lat: first.lat, lng: first.lng, index: 0, loop: self.routeCurrentLoop, cooldown: cdSec)
-                    }
-                } else if self.executionMode == 0 && self.loopMode == .teleportToStart { // 直線跳回起點
-                    self.currentRouteIndex = 1
-                    if let first = self.routePoints.first {
-                        self.currentLat = first.lat
-                        self.currentLng = first.lng
-                        self.syncEngineCoords(lat: first.lat, lng: first.lng, index: 1, loop: self.routeCurrentLoop, cooldown: 0)
-                    }
-                } else {
-                    self.currentRouteIndex = 0
-                    if let first = self.routePoints.first {
-                        self.currentLat = first.lat
-                        self.currentLng = first.lng
-                        self.syncEngineCoords(lat: first.lat, lng: first.lng, index: 0, loop: self.routeCurrentLoop, cooldown: 0)
-                    }
-                }
-                self.waitAccumulatedMs = 0.0
-                autoSaveCurrentProgress()
-                showToast("開始第 \(self.routeCurrentLoop + 1) 圈")
+                remSec += Double(points[i].waitTimeSec)
+            }
+        } else {
+            let safeIdx = min(max(currentIndex, 0), points.count - 1)
+            let curTarget = points[safeIdx]
+            if curTarget.isTeleport {
+                remSec += max(Double(curTarget.waitTimeSec) - waitAccumMs / 1000.0, 0.0)
             } else {
-                self.isRoutePaused = true
-                RouteProgressStore.clearProgress(for: self.activeRouteName)
-                showToast("已完成所有目標圈數！")
+                let dist = EngineMath.getDistance(lat1: currentLat, lon1: currentLng, lat2: curTarget.lat, lon2: curTarget.lng)
+                if dist <= 0.5 {
+                    remSec += max(Double(curTarget.waitTimeSec) - waitAccumMs / 1000.0, 0.0)
+                } else {
+                    remSec += (dist / safeSpeedMps) + Double(curTarget.waitTimeSec)
+                }
+            }
+            if safeIdx + 1 < points.count {
+                for i in (safeIdx + 1)..<points.count {
+                    if !points[i].isTeleport {
+                        remSec += EngineMath.getDistance(lat1: points[i - 1].lat, lon1: points[i - 1].lng, lat2: points[i].lat, lon2: points[i].lng) / safeSpeedMps
+                    }
+                    remSec += Double(points[i].waitTimeSec)
+                }
             }
         }
+
+        if loopTarget > 1 && currentLoop < loopTarget - 1 {
+            var fullLapSec = Double(points[0].waitTimeSec)
+            for i in 1..<points.count {
+                if !points[i].isTeleport {
+                    fullLapSec += EngineMath.getDistance(lat1: points[i - 1].lat, lon1: points[i - 1].lng, lat2: points[i].lat, lon2: points[i].lng) / safeSpeedMps
+                }
+                fullLapSec += Double(points[i].waitTimeSec)
+            }
+            remSec += Double(loopTarget - 1 - currentLoop) * fullLapSec
+        }
+
+        return max(remSec, 0.0)
     }
 
     private func pushCurrentLocation(lat: Double? = nil, lng: Double? = nil) {
@@ -1114,8 +1324,8 @@ public final class AutoFarmSession: ObservableObject {
         }
     }
 
-    /// 檢查通道握手狀態。若尚未握手過，嘗試智慧自動預檢；若成功則執行 action，失敗則提示使用者
-    public func ensureHandshakeVerified(actionName: String = "定位", action: @escaping () -> Void) {
+    /// 檢查通道握手狀態。若尚未握手過，嘗試智慧自動預檢 (優先使用目標座標以免閃現台北101)；若成功則執行 action，失敗則提示使用者
+    public func ensureHandshakeVerified(actionName: String = "定位", targetCoord: (lat: Double, lng: Double)? = nil, action: @escaping () -> Void) {
         if hasTestedHandshake {
             action()
             return
@@ -1123,14 +1333,14 @@ public final class AutoFarmSession: ObservableObject {
 
         showToast("正在進行通道握手預檢...")
         let pPath = pairingFilePath.isEmpty ? PairingStore.shared.pairingPath : pairingFilePath
-        let targetLat = currentLat
-        let targetLng = currentLng
+        let probeLat = targetCoord?.lat ?? currentLat
+        let probeLng = targetCoord?.lng ?? currentLng
         let devIP = deviceIP
 
         DispatchQueue.global(qos: .userInitiated).async {
             let result = LocationEngine.set(
-                latitude: targetLat,
-                longitude: targetLng,
+                latitude: probeLat,
+                longitude: probeLng,
                 pairingPath: pPath,
                 deviceIP: devIP
             )
@@ -1139,6 +1349,13 @@ public final class AutoFarmSession: ObservableObject {
                 case .success:
                     self.hasTestedHandshake = true
                     self.isSimulatingLocation = true
+                    if let tc = targetCoord {
+                        self.currentLat = tc.lat
+                        self.currentLng = tc.lng
+                        self.engineQueue.sync {
+                            self.syncEngineCoords(lat: tc.lat, lng: tc.lng)
+                        }
+                    }
                     self.showToast("通道握手成功，已建立定位連線！")
                     action()
                 case .failure(let err):
@@ -1146,7 +1363,7 @@ public final class AutoFarmSession: ObservableObject {
                     self.isSimulatingLocation = false
                     let detailed = LocationEngine.lastDetailedError
                     let reason = detailed.isEmpty ? err.localizedDescription : detailed
-                    self.showToast("⚠️ 通道尚未握手或連線失敗！", isError: true)
+                    self.showToast("通道尚未握手或連線失敗！", isError: true)
 
                     let alertMsg = """
 在執行【\(actionName)】前檢測到調試通道尚未建立連線。

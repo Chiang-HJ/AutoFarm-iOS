@@ -13,6 +13,8 @@ public struct HoldToConfirmButton: View {
     @State private var progress: Double = 0.0
     @State private var timer: Timer? = nil
     @State private var isHolding: Bool = false
+    @GestureState private var isPressing: Bool = false
+    @State private var cancelledByMove: Bool = false
 
     public init(
         title: String,
@@ -57,22 +59,50 @@ public struct HoldToConfirmButton: View {
         )
         .simultaneousGesture(
             DragGesture(minimumDistance: 0)
-                .onChanged { _ in
-                    if !isHolding {
+                .updating($isPressing) { _, state, _ in
+                    state = true
+                }
+                .onChanged { value in
+                    let dist = hypot(value.translation.width, value.translation.height)
+                    if dist > 12 {
+                        if !cancelledByMove {
+                            cancelledByMove = true
+                            cancelHolding()
+                        }
+                        return
+                    }
+                    if !isHolding && !cancelledByMove {
                         startHolding()
                     }
                 }
                 .onEnded { _ in
+                    cancelledByMove = false
                     cancelHolding()
                 }
         )
+        .onChange(of: isPressing) { pressing in
+            if !pressing {
+                cancelledByMove = false
+                cancelHolding()
+            }
+        }
+        .onDisappear {
+            cancelledByMove = false
+            cancelHolding()
+        }
     }
 
     private func startHolding() {
+        timer?.invalidate()
+        timer = nil
         isHolding = true
         progress = 0.0
         let step = 0.04
         timer = Timer.scheduledTimer(withTimeInterval: step, repeats: true) { t in
+            guard isHolding else {
+                t.invalidate()
+                return
+            }
             progress += step / duration
             if progress >= 1.0 {
                 t.invalidate()

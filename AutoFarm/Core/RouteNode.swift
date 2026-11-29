@@ -44,8 +44,8 @@ public struct RouteNode: Codable, Identifiable, Equatable {
         case lat, lng, waitTimeSec, isTeleport, label
         case flowerIndex, totalFlowers, lapIndex, totalLaps
         case fruitIndex, totalFruits
-        // Compatibility keys with Android route.json format
-        case first, second
+        // Compatibility keys with Android route.json / GPX JSON format
+        case first, second, lon
     }
 
     public init(from decoder: Decoder) throws {
@@ -62,6 +62,8 @@ public struct RouteNode: Codable, Identifiable, Equatable {
             self.lng = lngVal
         } else if let secondVal = try? container.decode(Double.self, forKey: .second) {
             self.lng = secondVal
+        } else if let lonVal = try? container.decode(Double.self, forKey: .lon) {
+            self.lng = lonVal
         } else {
             self.lng = 0.0
         }

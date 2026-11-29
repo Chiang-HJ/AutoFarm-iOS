@@ -161,7 +161,7 @@ public enum MushroomOcrEngine {
         // 確保以「蘑菇」結尾
         if !clean.hasSuffix("蘑菇") {
             if clean.hasSuffix("菇") {
-                clean += "蘑"
+                clean = String(clean.dropLast()) + "蘑菇"
             } else {
                 clean += "蘑菇"
             }

@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import CoreLocation
+import zlib
 
 public enum DatabaseSortMode: String, CaseIterable, Identifiable {
     case recentlyUsed = "最近使用"
@@ -695,7 +696,7 @@ public final class SavedDatabaseStore: ObservableObject {
         }
     }
 
-    /// 從 JSON 備份檔還原全庫資料 (相容 iOS 備份與 Android APK 備份)
+    /// 從備份檔還原全庫資料 (支援 iOS JSON 備份、Android ZIP 全庫備份，以及 GPX 檔案)
     public func restoreFullBackup(from url: URL, merge: Bool = true) -> (success: Bool, message: String) {
         let isSecured = url.startAccessingSecurityScopedResource()
         defer {
@@ -710,7 +711,57 @@ public final class SavedDatabaseStore: ObservableObject {
         var resolvedRoutes: [SavedRoute] = []
         var resolvedHistory: [LocationHistoryItem] = []
 
-        if let payload = try? JSONDecoder().decode(DatabaseBackupPayload.self, from: data) {
+        if data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B {
+            // Android / 標準 ZIP 全庫備份解析
+            guard let entries = extractEntriesFromZip(data: data) else {
+                return (false, "ZIP 備份檔案格式無效或已損壞")
+            }
+
+            if let bmData = entries.first(where: { URL(fileURLWithPath: $0.key).lastPathComponent == "bookmarks_backup.json" })?.value,
+               let bmMap = try? JSONSerialization.jsonObject(with: bmData) as? [String: Any] {
+                for (name, rawVal) in bmMap {
+                    let coordStr = "\(rawVal)"
+                    let parts = coordStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    if parts.count >= 2, let lat = Double(parts[0]), let lng = Double(parts[1]) {
+                        resolvedLocations.append(SavedLocation(name: name, latitude: lat, longitude: lng))
+                    }
+                }
+            }
+
+            var importedRouteBaseNames = Set<String>()
+            let skippedNames: Set<String> = ["bookmarks_backup.json", "settings_backup.json", "pin_sort_backup.json", "global_vars_backup.json"]
+            let sortedKeys = entries.keys.sorted()
+
+            for entryName in sortedKeys {
+                if entryName.hasPrefix("templates/") { continue }
+                let fileName = URL(fileURLWithPath: entryName).lastPathComponent
+                if skippedNames.contains(fileName) || fileName.hasPrefix("global_vars_") { continue }
+                guard fileName.lowercased().hasSuffix(".route.json"), let entryData = entries[entryName] else { continue }
+
+                let baseName = String(fileName.dropLast(".route.json".count))
+                if let nodes = try? JSONDecoder().decode([RouteNode].self, from: entryData), !nodes.isEmpty {
+                    resolvedRoutes.append(SavedRoute(name: baseName, nodes: nodes))
+                    importedRouteBaseNames.insert(baseName)
+                }
+            }
+
+            for entryName in sortedKeys {
+                if entryName.hasPrefix("templates/") { continue }
+                let fileName = URL(fileURLWithPath: entryName).lastPathComponent
+                guard fileName.lowercased().hasSuffix(".gpx"), let entryData = entries[entryName],
+                      let gpxText = String(data: entryData, encoding: .utf8) ?? String(data: entryData, encoding: .ascii) else { continue }
+
+                let baseName = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+                if importedRouteBaseNames.contains(baseName) { continue }
+                for r in parseGPXMulti(content: gpxText, fallbackName: baseName) where !r.nodes.isEmpty {
+                    resolvedRoutes.append(SavedRoute(name: r.name, nodes: r.nodes))
+                }
+            }
+
+            if resolvedLocations.isEmpty && resolvedRoutes.isEmpty {
+                return (false, "ZIP 備份內未找到可匯入的座標或路線")
+            }
+        } else if let payload = try? JSONDecoder().decode(DatabaseBackupPayload.self, from: data) {
             resolvedLocations = payload.savedLocations
             resolvedRoutes = payload.savedRoutes
             resolvedHistory = payload.locationHistory
@@ -733,6 +784,15 @@ public final class SavedDatabaseStore: ObservableObject {
             resolvedLocations = locList
         } else if let routeList = try? JSONDecoder().decode([SavedRoute].self, from: data) {
             resolvedRoutes = routeList
+        } else if url.pathExtension.lowercased() == "gpx",
+                  let gpxText = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
+            let fallback = url.deletingPathExtension().lastPathComponent
+            resolvedRoutes = parseGPXMulti(content: gpxText, fallbackName: fallback)
+                .filter { !$0.nodes.isEmpty }
+                .map { SavedRoute(name: $0.name, nodes: $0.nodes) }
+            if resolvedRoutes.isEmpty {
+                return (false, "GPX 檔案內未包含有效路線點位")
+            }
         } else {
             return (false, "備份檔案格式無效或已損壞")
         }
@@ -764,6 +824,123 @@ public final class SavedDatabaseStore: ObservableObject {
         saveHistory()
 
         return (true, "成功匯入 \(resolvedLocations.count) 個座標、\(resolvedRoutes.count) 條路線！")
+    }
+
+    private func extractEntriesFromZip(data: Data) -> [String: Data]? {
+        let count = data.count
+        guard count >= 22 else { return nil }
+
+        func readUInt16LE(_ offset: Int) -> UInt16 {
+            return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        }
+        func readUInt32LE(_ offset: Int) -> UInt32 {
+            return UInt32(data[offset])
+                | (UInt32(data[offset + 1]) << 8)
+                | (UInt32(data[offset + 2]) << 16)
+                | (UInt32(data[offset + 3]) << 24)
+        }
+
+        let minOffset = max(0, count - 65557)
+        var eocdOffset: Int? = nil
+        var i = count - 22
+        while i >= minOffset {
+            if data[i] == 0x50 && data[i + 1] == 0x4B && data[i + 2] == 0x05 && data[i + 3] == 0x06 {
+                let commentLen = Int(readUInt16LE(i + 20))
+                if i + 22 + commentLen <= count {
+                    eocdOffset = i
+                    break
+                }
+            }
+            i -= 1
+        }
+        guard let eocd = eocdOffset else { return nil }
+
+        let totalEntries = Int(readUInt16LE(eocd + 10))
+        let cdSize = Int(readUInt32LE(eocd + 12))
+        let cdOffset = Int(readUInt32LE(eocd + 16))
+        guard cdOffset >= 0, cdSize >= 0, cdOffset + cdSize <= eocd else { return nil }
+
+        var entries: [String: Data] = [:]
+        var pos = cdOffset
+        var processed = 0
+        while pos + 46 <= cdOffset + cdSize && processed < totalEntries {
+            guard data[pos] == 0x50 && data[pos + 1] == 0x4B && data[pos + 2] == 0x01 && data[pos + 3] == 0x02 else {
+                break
+            }
+            let method = readUInt16LE(pos + 10)
+            let compSize = Int(readUInt32LE(pos + 20))
+            let uncompSize = Int(readUInt32LE(pos + 24))
+            let nameLen = Int(readUInt16LE(pos + 28))
+            let extraLen = Int(readUInt16LE(pos + 30))
+            let commentLen = Int(readUInt16LE(pos + 32))
+            let lfhOffset = Int(readUInt32LE(pos + 42))
+            let nextPos = pos + 46 + nameLen + extraLen + commentLen
+            guard nextPos <= cdOffset + cdSize else { break }
+
+            let nameData = data[(pos + 46)..<(pos + 46 + nameLen)]
+            let fileName = String(data: nameData, encoding: .utf8) ?? String(decoding: nameData, as: UTF8.self)
+            pos = nextPos
+            processed += 1
+
+            if fileName.hasSuffix("/") || compSize < 0 || uncompSize < 0 || compSize > 50_000_000 || uncompSize > 50_000_000 {
+                continue
+            }
+            guard lfhOffset >= 0, lfhOffset + 30 <= count,
+                  data[lfhOffset] == 0x50 && data[lfhOffset + 1] == 0x4B && data[lfhOffset + 2] == 0x03 && data[lfhOffset + 3] == 0x04 else {
+                continue
+            }
+            let lfhNameLen = Int(readUInt16LE(lfhOffset + 26))
+            let lfhExtraLen = Int(readUInt16LE(lfhOffset + 28))
+            let payloadStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen
+            let payloadEnd = payloadStart + compSize
+            guard payloadStart >= 0, payloadEnd <= count else { continue }
+
+            let slice = data.subdata(in: payloadStart..<payloadEnd)
+            if method == 0 {
+                entries[fileName] = slice
+            } else if method == 8 {
+                if let inflated = inflateRawDeflate(slice, expectedSize: uncompSize) {
+                    entries[fileName] = inflated
+                }
+            }
+        }
+        return entries
+    }
+
+    private func inflateRawDeflate(_ compressed: Data, expectedSize: Int) -> Data? {
+        if compressed.isEmpty { return Data() }
+        return compressed.withUnsafeBytes { srcRaw -> Data? in
+            guard let srcBase = srcRaw.bindMemory(to: Bytef.self).baseAddress else { return nil }
+            var stream = z_stream()
+            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: srcBase)
+            stream.avail_in = uInt(compressed.count)
+            let initRc = inflateInit2_(&stream, -MAX_WBITS, zlibVersion(), Int32(MemoryLayout<z_stream>.size))
+            guard initRc == Z_OK else { return nil }
+            defer { inflateEnd(&stream) }
+
+            var decompressed = Data()
+            decompressed.reserveCapacity(max(expectedSize, 4096))
+            var buffer = [UInt8](repeating: 0, count: 65536)
+
+            while true {
+                let rc: Int32 = buffer.withUnsafeMutableBytes { dstRaw in
+                    guard let dstBase = dstRaw.bindMemory(to: Bytef.self).baseAddress else { return Z_MEM_ERROR }
+                    stream.next_out = dstBase
+                    stream.avail_out = uInt(buffer.count)
+                    return inflate(&stream, Z_NO_FLUSH)
+                }
+                let produced = buffer.count - Int(stream.avail_out)
+                if produced > 0 {
+                    decompressed.append(buffer, count: produced)
+                }
+                if rc == Z_STREAM_END {
+                    return decompressed
+                }
+                if rc != Z_OK {
+                    return nil
+                }
+            }
+        }
     }
 
     // MARK: - 內部解析工具

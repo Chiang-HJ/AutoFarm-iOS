@@ -235,7 +235,7 @@ public struct FruitNoticeSheet: View {
                     .font(.system(size: 14))
             } else {
                 ForEach(station.matureFlowers) { flower in
-                    let matches = station.findMatchingRoutes(for: flower)
+                    let matches = station.findMatchingRoutes(for: flower, purpose: .harvest)
                     let hasRoute = !matches.isEmpty
                     let isSelected = selectedFlowerIndices.contains(flower.index)
 
@@ -304,12 +304,12 @@ public struct FruitNoticeSheet: View {
     }
 
     private func countFlowersWithRoutes() -> Int {
-        station.matureFlowers.filter { !station.findMatchingRoutes(for: $0).isEmpty }.count
+        station.matureFlowers.filter { !station.findMatchingRoutes(for: $0, purpose: .harvest).isEmpty }.count
     }
 
     private func selectAllValidFlowers() {
         let validIndices = station.matureFlowers
-            .filter { !station.findMatchingRoutes(for: $0).isEmpty }
+            .filter { !station.findMatchingRoutes(for: $0, purpose: .harvest).isEmpty }
             .map { $0.index }
         self.selectedFlowerIndices = Set(validIndices)
     }
@@ -320,8 +320,9 @@ public struct FruitNoticeSheet: View {
 
         var combinedBaseNodes: [RouteNode] = []
         for flower in selectedFlowers {
-            let matches = station.findMatchingRoutes(for: flower)
-            if let best = matches.first {
+            let matches = station.findMatchingRoutes(for: flower, purpose: .harvest)
+            let pref = station.getPreferredRouteName(for: flower.name, purpose: .harvest)
+            if let best = matches.first(where: { $0.route.name == pref }) ?? matches.first {
                 combinedBaseNodes.append(contentsOf: best.route.nodes)
             }
         }
@@ -457,7 +458,7 @@ private struct FruitFlowerCard: View {
                 .cornerRadius(8)
             } else {
                 // 具備匹配路線時的選擇與啟動 (只列出單一推薦路線，支援手動更正並記憶)
-                let pref = FlowerStationManager.shared.getPreferredRouteName(for: flower.name)
+                let pref = FlowerStationManager.shared.getPreferredRouteName(for: flower.name, purpose: .harvest)
                 let activeRouteName = !customSelectedRouteName.isEmpty ? customSelectedRouteName : (pref ?? (matches.first(where: { $0.isHarvestRecommended })?.route.name ?? matches.first?.route.name ?? ""))
                 let activeMatch = matches.first(where: { $0.route.name == activeRouteName }) ?? matches.first
 
@@ -473,7 +474,7 @@ private struct FruitFlowerCard: View {
                                     ForEach(matches) { m in
                                         Button(action: {
                                             customSelectedRouteName = m.route.name
-                                            FlowerStationManager.shared.setPreferredRouteName(m.route.name, for: flower.name)
+                                            FlowerStationManager.shared.setPreferredRouteName(m.route.name, for: flower.name, purpose: .harvest)
                                             session.showToast("已更正並記住【\(flower.name)】使用路線為【\(m.route.name)】")
                                         }) {
                                             HStack {
@@ -488,7 +489,7 @@ private struct FruitFlowerCard: View {
                                     ForEach(SavedDatabaseStore.shared.savedRoutes) { r in
                                         Button(action: {
                                             customSelectedRouteName = r.name
-                                            FlowerStationManager.shared.setPreferredRouteName(r.name, for: flower.name)
+                                            FlowerStationManager.shared.setPreferredRouteName(r.name, for: flower.name, purpose: .harvest)
                                             session.showToast("已更正並記住【\(flower.name)】使用路線為【\(r.name)】")
                                         }) {
                                             Text(r.name)
@@ -510,7 +511,7 @@ private struct FruitFlowerCard: View {
                         }
 
                         Button(action: {
-                            FlowerStationManager.shared.setPreferredRouteName(currentMatch.route.name, for: flower.name)
+                            FlowerStationManager.shared.setPreferredRouteName(currentMatch.route.name, for: flower.name, purpose: .harvest)
                             session.startFruitRoute(
                                 name: currentMatch.route.name,
                                 basePoints: currentMatch.route.nodes,

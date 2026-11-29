@@ -32,7 +32,8 @@ public struct ResumeProgressSheet: View {
                     .fontWeight(.medium)
 
                 let loopStr = progress.loopTarget == 0 ? "第 \(progress.currentLoop + 1) 圈 / ∞" : "第 \(progress.currentLoop + 1) / \(progress.loopTarget) 圈"
-                Text("暫存進度：\(loopStr)，第 \(progress.currentRouteIndex + 1) / \(progress.totalPoints) 點")
+                let dp = progress.displayProgressPoint
+                Text("暫存進度：\(loopStr)，第 \(dp.current) / \(dp.total) 點")
                     .font(.subheadline)
                     .foregroundColor(.secondary)
 

@@ -52,6 +52,43 @@ public struct MultiFlowerSettings: Codable, Equatable {
         self.circle1 = circle1
         self.circle2 = circle2
     }
+
+    /// 從 UserDefaults 讀取使用者在模式設定頁儲存的雙圈參數 (避免快捷卡位使用記憶體預設值)
+    public static func loadSaved() -> MultiFlowerSettings {
+        let ud = UserDefaults.standard
+        let def = MultiFlowerSettings()
+        let hasSaved = (ud.object(forKey: "cfg_flowerTeleport") != nil) || (ud.object(forKey: "cfg_selectedMode") != nil)
+        guard hasSaved else { return def }
+
+        let c1Rad = ud.double(forKey: "cfg_circle1Radius")
+        let c1Loops = ud.double(forKey: "cfg_circle1Loops")
+        let c1WaitB = ud.object(forKey: "cfg_circle1WaitBefore") != nil ? ud.integer(forKey: "cfg_circle1WaitBefore") : def.circle1.waitBeforeSec
+        let c1WaitA = ud.object(forKey: "cfg_circle1WaitAfter") != nil ? ud.integer(forKey: "cfg_circle1WaitAfter") : def.circle1.waitAfterSec
+
+        let c2Rad = ud.double(forKey: "cfg_circle2Radius")
+        let c2Loops = ud.double(forKey: "cfg_circle2Loops")
+        let c2WaitB = ud.object(forKey: "cfg_circle2WaitBefore") != nil ? ud.integer(forKey: "cfg_circle2WaitBefore") : def.circle2.waitBeforeSec
+        let c2WaitA = ud.object(forKey: "cfg_circle2WaitAfter") != nil ? ud.integer(forKey: "cfg_circle2WaitAfter") : def.circle2.waitAfterSec
+
+        return MultiFlowerSettings(
+            flowerTeleport: ud.object(forKey: "cfg_flowerTeleport") != nil ? ud.bool(forKey: "cfg_flowerTeleport") : def.flowerTeleport,
+            enableCircle2: ud.object(forKey: "cfg_enableCircle2") != nil ? ud.bool(forKey: "cfg_enableCircle2") : def.enableCircle2,
+            flowerJitter: ud.object(forKey: "cfg_flowerJitter") != nil ? ud.bool(forKey: "cfg_flowerJitter") : def.flowerJitter,
+            flowerAlternate: ud.object(forKey: "cfg_flowerAlternate") != nil ? ud.bool(forKey: "cfg_flowerAlternate") : def.flowerAlternate,
+            circle1: FlowerCircleConfig(
+                radius: c1Rad > 0 ? c1Rad : def.circle1.radius,
+                loops: c1Loops > 0 ? c1Loops : def.circle1.loops,
+                waitBeforeSec: c1WaitB,
+                waitAfterSec: c1WaitA
+            ),
+            circle2: FlowerCircleConfig(
+                radius: c2Rad > 0 ? c2Rad : def.circle2.radius,
+                loops: c2Loops > 0 ? c2Loops : def.circle2.loops,
+                waitBeforeSec: c2WaitB,
+                waitAfterSec: c2WaitA
+            )
+        )
+    }
 }
 
 public final class FlowerPlantingEngine {

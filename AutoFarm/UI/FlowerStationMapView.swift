@@ -20,6 +20,8 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
         mapView.showsScale = true
 
         let tapGesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleMapTap(_:)))
+        tapGesture.cancelsTouchesInView = false
+        tapGesture.delegate = context.coordinator
         mapView.addGestureRecognizer(tapGesture)
 
         // 初始預設視角：直接定位到孟買花田核心區域 (19.0542, 72.8450)
@@ -33,10 +35,13 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
     public func updateUIView(_ mapView: MKMapView, context: Context) {
         context.coordinator.parent = self
 
-        // 使用者要求：花田總覽只顯示印度的花田 ("印")
-        let points = station.allPoints.filter { $0.name.hasPrefix("印") }
-        if context.coordinator.cachedPointCount != points.count {
+        // 使用者要求：花田總覽只顯示印度的花田 ("印")，並隱藏已被他人卡位或處於隱藏倒數的花田
+        let points = station.allPoints.filter { $0.name.hasPrefix("印") && $0.isVisibleOnMap(myUid: station.stationUid) }
+        if context.coordinator.cachedPointCount != points.count ||
+           context.coordinator.cachedLastSyncTime != station.lastSyncTime {
             context.coordinator.cachedPointCount = points.count
+            context.coordinator.cachedLastSyncTime = station.lastSyncTime
+            context.coordinator.currentRoutePolyline = nil
 
             mapView.removeOverlays(mapView.overlays)
             mapView.removeAnnotations(mapView.annotations)
@@ -80,8 +85,8 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
                 }
 
                 // 繪製該花田之推薦路線折線
-                let matches = station.findMatchingRoutes(for: sel)
-                let pref = station.getPreferredRouteName(for: sel.name)
+                let matches = station.findMatchingRoutes(for: sel, purpose: .plant)
+                let pref = station.getPreferredRouteName(for: sel.name, purpose: .plant)
                 if let best = matches.first(where: { $0.route.name == pref }) ?? matches.first,
                    best.route.nodes.count > 1 {
                     let routeCoords = best.route.nodes.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lng) }
@@ -97,9 +102,10 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
         Coordinator(self)
     }
 
-    public class Coordinator: NSObject, MKMapViewDelegate {
+    public class Coordinator: NSObject, MKMapViewDelegate, UIGestureRecognizerDelegate {
         var parent: FlowerStationMapContainer
         var cachedPointCount: Int = -1
+        var cachedLastSyncTime: Date? = nil
         var lastSelectedId: String = ""
         var currentRoutePolyline: MKPolyline?
 
@@ -116,16 +122,16 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
                 return renderer
             } else if let poly = overlay as? StationPolygon {
                 let renderer = MKPolygonRenderer(polygon: poly)
-                let isCooling = poly.point.isCounting
-                renderer.fillColor = isCooling ? UIColor.systemRed.withAlphaComponent(0.20) : UIColor.systemGreen.withAlphaComponent(0.20)
-                renderer.strokeColor = isCooling ? UIColor.systemRed : UIColor.systemGreen
+                let color: UIColor = poly.point.isCounting ? .systemRed : (poly.point.isOccupiedPreSlot ? .systemOrange : .systemGreen)
+                renderer.fillColor = color.withAlphaComponent(0.20)
+                renderer.strokeColor = color
                 renderer.lineWidth = 2.8
                 return renderer
             } else if let circle = overlay as? StationCircle {
                 let renderer = MKCircleRenderer(circle: circle)
-                let isCooling = circle.point.isCounting
-                renderer.fillColor = isCooling ? UIColor.systemRed.withAlphaComponent(0.20) : UIColor.systemGreen.withAlphaComponent(0.20)
-                renderer.strokeColor = isCooling ? UIColor.systemRed : UIColor.systemGreen
+                let color: UIColor = circle.point.isCounting ? .systemRed : (circle.point.isOccupiedPreSlot ? .systemOrange : .systemGreen)
+                renderer.fillColor = color.withAlphaComponent(0.20)
+                renderer.strokeColor = color
                 renderer.lineWidth = 2.8
                 return renderer
             }
@@ -143,22 +149,38 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
                 view?.annotation = annotation
             }
 
-            let isCooling = stationAnno.point.isCounting
-            view?.markerTintColor = isCooling ? .systemRed : .systemGreen
-            view?.glyphText = stationAnno.point.displayBadgeNumber
+            let pt = stationAnno.point
+            view?.markerTintColor = pt.isCounting ? .systemRed : (pt.isOccupiedPreSlot ? .systemOrange : .systemGreen)
+            view?.glyphText = pt.displayBadgeNumber
             view?.titleVisibility = .visible
             return view
         }
 
         public func mapView(_ mapView: MKMapView, didSelect view: MKAnnotationView) {
             guard let stationAnno = view.annotation as? StationBadgeAnnotation else { return }
+            mapView.deselectAnnotation(view.annotation, animated: false)
             parent.selectedPoint = stationAnno.point
             parent.onSelectPoint?(stationAnno.point)
+        }
+
+        public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            var view: UIView? = touch.view
+            while let cur = view {
+                if cur is MKAnnotationView { return false }
+                view = cur.superview
+            }
+            return true
         }
 
         @objc public func handleMapTap(_ gesture: UITapGestureRecognizer) {
             guard let mapView = gesture.view as? MKMapView else { return }
             let tapLocation = gesture.location(in: mapView)
+            for anno in mapView.annotations {
+                let annoPt = mapView.convert(anno.coordinate, toPointTo: mapView)
+                if hypot(tapLocation.x - annoPt.x, tapLocation.y - annoPt.y) <= 22.0 {
+                    return
+                }
+            }
             let tapCoord = mapView.convert(tapLocation, toCoordinateFrom: mapView)
             let tapMapPoint = MKMapPoint(tapCoord)
 
@@ -356,11 +378,11 @@ public struct FlowerStationMapView: View {
         .padding(.vertical, 6)
     }
 
-    // MARK: - 空間待命 / 冷卻中 頁籤列 (對齊附圖，僅統計印度花田，已卡位者不計入待命)
+    // MARK: - 空間待命 / 冷卻中 頁籤列 (僅統計印度花田，排除他人已卡位或隱藏花田)
     private var filterTabsBar: some View {
         let indiaPoints = station.allPoints.filter { $0.name.hasPrefix("印") }
-        let idleCount = indiaPoints.filter { !$0.isCounting && $0.occupierUid == nil && $0.planter.isEmpty && !$0.isHidden }.count
-        let coolingCount = indiaPoints.filter { $0.isCounting }.count
+        let idleCount = indiaPoints.filter { $0.isVisibleInPublicIdle(myUid: station.stationUid) }.count
+        let coolingCount = indiaPoints.filter { $0.isVisibleInPublicCooling(myUid: station.stationUid) }.count
 
         return HStack(spacing: 12) {
             // 空間待命按鈕
@@ -397,14 +419,13 @@ public struct FlowerStationMapView: View {
         .padding(.vertical, 8)
     }
 
-    // MARK: - 花田清單 (使用者要求：僅顯示印度花田，空間待命排除被卡位花田)
+    // MARK: - 花田清單 (僅顯示印度花田，排除他人已卡位與隱藏倒數花田)
     private var filteredPoints: [FlowerStationPoint] {
         var list = station.allPoints.filter { $0.name.hasPrefix("印") }
         if filterTab == 0 {
-            // 空間待命：必須為非計時中，且未被任何人卡位
-            list = list.filter { !$0.isCounting && $0.occupierUid == nil && $0.planter.isEmpty && !$0.isHidden }
+            list = list.filter { $0.isVisibleInPublicIdle(myUid: station.stationUid) }
         } else {
-            list = list.filter { $0.isCounting }
+            list = list.filter { $0.isVisibleInPublicCooling(myUid: station.stationUid) }
         }
 
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -454,7 +475,7 @@ public struct FlowerStationMapView: View {
                     .foregroundColor(.white)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(p.isCounting ? Color.red : Color.green)
+                    .background(p.isCounting ? Color.red : (p.isOccupiedPreSlot ? Color.orange : Color.green))
                     .cornerRadius(6)
 
                 Text(p.name)
@@ -481,6 +502,10 @@ public struct FlowerStationMapView: View {
                             .font(.system(size: 13, weight: .bold, design: .monospaced))
                     }
                     .foregroundColor(.red)
+                } else if p.isOccupiedPreSlot {
+                    Text("卡位中")
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundColor(.orange)
                 } else {
                     Text("待命中")
                         .font(.system(size: 12, weight: .bold))
@@ -488,9 +513,9 @@ public struct FlowerStationMapView: View {
                 }
             }
 
-            // 備註與卡位者 (僅在冷卻中顯示，待命時自動清空不顯示)
+            // 備註與卡位者 (冷卻中與本人卡位中皆顯示)
             HStack(spacing: 12) {
-                if p.isCounting && !p.planter.isEmpty {
+                if (p.isCounting || p.isOccupiedPreSlot) && !p.planter.isEmpty {
                     HStack(spacing: 4) {
                         Image(systemName: "person.fill")
                             .font(.system(size: 11))
@@ -500,7 +525,7 @@ public struct FlowerStationMapView: View {
                     .foregroundColor(.secondary)
                 }
 
-                if p.isCounting && !p.remark.isEmpty {
+                if (p.isCounting || p.isOccupiedPreSlot) && !p.remark.isEmpty {
                     HStack(spacing: 4) {
                         Image(systemName: "note.text")
                             .font(.system(size: 11))

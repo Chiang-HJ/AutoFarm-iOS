@@ -42,7 +42,7 @@ public struct StationQuickSlotSheet: View {
                             Text("冷卻中 (剩餘 \(formatSeconds(point.remainingSeconds)))")
                                 .bold()
                                 .foregroundColor(.red)
-                        } else if let occ = point.occupierUid, !occ.isEmpty {
+                        } else if point.isOccupiedPreSlot {
                             Text("由 \(point.planter.isEmpty ? "他人" : point.planter) 佔用中")
                                 .bold()
                                 .foregroundColor(.orange)
@@ -85,13 +85,13 @@ public struct StationQuickSlotSheet: View {
                         Spacer()
 
                         Menu {
-                            let matches = station.findMatchingRoutes(for: point)
+                            let matches = station.findMatchingRoutes(for: point, purpose: .plant)
                             if !matches.isEmpty {
                                 Text("智慧匹配路線").font(.caption)
                                 ForEach(matches) { m in
                                     Button(action: {
                                         selectedRouteName = m.route.name
-                                        station.setPreferredRouteName(m.route.name, for: point.name)
+                                        station.setPreferredRouteName(m.route.name, for: point.name, purpose: .plant)
                                         session.showToast("已更正並記住【\(point.name)】推薦路線為【\(m.route.name)】")
                                     }) {
                                         HStack {
@@ -109,7 +109,7 @@ public struct StationQuickSlotSheet: View {
                             ForEach(SavedDatabaseStore.shared.savedRoutes) { r in
                                 Button(action: {
                                     selectedRouteName = r.name
-                                    station.setPreferredRouteName(r.name, for: point.name)
+                                    station.setPreferredRouteName(r.name, for: point.name, purpose: .plant)
                                     session.showToast("已更正並記住【\(point.name)】推薦路線為【\(r.name)】")
                                 }) {
                                     Text(r.name)
@@ -181,8 +181,8 @@ public struct StationQuickSlotSheet: View {
                 let name = station.stationDisplayName
                 self.inputNickname = !name.isEmpty ? name : station.stationEmail
                 self.inputRemark = ""
-                let matches = station.findMatchingRoutes(for: point)
-                let pref = station.getPreferredRouteName(for: point.name)
+                let matches = station.findMatchingRoutes(for: point, purpose: .plant)
+                let pref = station.getPreferredRouteName(for: point.name, purpose: .plant)
                 let best = matches.first(where: { $0.route.name == pref }) ?? matches.first
                 self.selectedRouteName = best?.route.name ?? (pref ?? "")
             }
@@ -212,13 +212,14 @@ public struct StationQuickSlotSheet: View {
                 if startCruise {
                     if !self.selectedRouteName.isEmpty,
                        let chosenRoute = SavedDatabaseStore.shared.savedRoutes.first(where: { $0.name == self.selectedRouteName }) {
-                        self.station.setPreferredRouteName(chosenRoute.name, for: point.name)
+                        self.station.setPreferredRouteName(chosenRoute.name, for: point.name, purpose: .plant)
+                        let savedSettings = MultiFlowerSettings.loadSaved()
                         // 以繞圈種花模式開跑 (executionMode = 1)
                         self.session.startFlowerRoute(
                             name: chosenRoute.name,
                             basePoints: chosenRoute.nodes,
                             loops: 0,
-                            settings: self.session.flowerSettings
+                            settings: savedSettings
                         )
                         SavedDatabaseStore.shared.useRoute(name: chosenRoute.name)
                         self.session.showToast("已卡位並啟動【\(chosenRoute.name)】繞圈種花巡航！")

@@ -495,27 +495,36 @@ public struct SettingsSheet: View {
         isTesting = true
         testResultText = nil
 
+        let lat = session.currentLat
+        let lng = session.currentLng
         let pPath = session.pairingFilePath.isEmpty ? PairingStore.shared.pairingPath : session.pairingFilePath
-        let result = LocationEngine.set(
-            latitude: session.currentLat,
-            longitude: session.currentLng,
-            pairingPath: pPath,
-            deviceIP: session.deviceIP
-        )
+        let devIP = session.deviceIP
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-            self.isTesting = false
-            switch result {
-            case .success:
-                self.isSuccess = true
-                self.testResultText = "通道握手成功！底層調試服務已就緒，可開回行動數據開始巡航。"
-                session.hasTestedHandshake = true
-                session.isSimulatingLocation = true
-            case .failure(let err):
-                self.isSuccess = false
-                self.testResultText = "握手未成功: \(err.localizedDescription)"
-                session.hasTestedHandshake = false
-                session.isSimulatingLocation = false
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = LocationEngine.set(
+                latitude: lat,
+                longitude: lng,
+                pairingPath: pPath,
+                deviceIP: devIP
+            )
+
+            DispatchQueue.main.async {
+                self.isTesting = false
+                switch result {
+                case .success:
+                    self.isSuccess = true
+                    self.testResultText = "通道握手成功！底層調試服務已就緒，可開回行動數據開始巡航。"
+                    session.hasTestedHandshake = true
+                    session.isSimulatingLocation = true
+                    session.ensureEngineRunning()
+                case .failure(let err):
+                    self.isSuccess = false
+                    let detailed = LocationEngine.lastDetailedError
+                    let reason = detailed.isEmpty ? err.localizedDescription : detailed
+                    self.testResultText = "握手未成功: \(reason)"
+                    session.hasTestedHandshake = false
+                    session.isSimulatingLocation = false
+                }
             }
         }
     }

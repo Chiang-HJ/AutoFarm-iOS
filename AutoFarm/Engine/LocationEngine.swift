@@ -201,16 +201,18 @@ enum LocationEngine {
             return tunnelCreate
         }
 
-        if let remoteServerError = remote_server_connect_rsd(adapter, handshake, &remoteServer) {
+        let rawAdapter = adapter
+        let rawHandshake = handshake
+        adapter = nil
+        handshake = nil
+
+        if let remoteServerError = remote_server_connect_rsd(rawAdapter, rawHandshake, &remoteServer) {
             let detail = extractError(remoteServerError)
             idevice_error_free(remoteServerError)
             cleanup()
             lastDetailedError = "RemoteXPC 握手失敗: \(detail)"
             return remoteServerCode
         }
-        // adapter 與 handshake 已被 Rust 端接管消耗，立即置空避免 cleanup 重複釋放導致 Crash
-        adapter = nil
-        handshake = nil
 
         // 連線成功後儲存更新後的配對資料
         let savePath = pairingPath.isEmpty ? PairingStore.shared.pairingPath : pairingPath
@@ -270,7 +272,8 @@ enum LocationEngine {
 
         var tempAdapter: OpaquePointer?
         var tempHandshake: OpaquePointer?
-        let providerError = withUnsafePointer(to: &address) { pointer in
+        var targetIP = actualIP
+        var providerError = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 tunnel_create_rppairing(
                     $0,
@@ -284,18 +287,57 @@ enum LocationEngine {
                 )
             }
         }
-        guard providerError == nil, let tempAdapter, let tempHandshake else { return ok }
 
+        if providerError != nil {
+            let altIP = (targetIP == "10.7.1.1") ? "10.7.0.1" : (targetIP == "10.7.0.1" ? "10.7.1.1" : "")
+            if !altIP.isEmpty {
+                var altAddress = sockaddr_in()
+                altAddress.sin_family = sa_family_t(AF_INET)
+                altAddress.sin_port = in_port_t(49152).bigEndian
+                if altIP.withCString({ inet_pton(AF_INET, $0, &altAddress.sin_addr) }) == 1 {
+                    idevice_error_free(providerError)
+                    if let h = tempHandshake { rsd_handshake_free(h); tempHandshake = nil }
+                    if let a = tempAdapter { adapter_free(a); tempAdapter = nil }
+                    providerError = withUnsafePointer(to: &altAddress) { pointer in
+                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                            tunnel_create_rppairing(
+                                $0,
+                                socklen_t(MemoryLayout<sockaddr_in>.stride),
+                                "AutoFarm",
+                                pairingHandle,
+                                nil,
+                                nil,
+                                &tempAdapter,
+                                &tempHandshake
+                            )
+                        }
+                    }
+                    if providerError == nil {
+                        targetIP = altIP
+                    }
+                }
+            }
+        }
+
+        if let providerError {
+            idevice_error_free(providerError)
+            if let h = tempHandshake { rsd_handshake_free(h) }
+            if let a = tempAdapter { adapter_free(a) }
+            return ok
+        }
+        guard let rawAdapter = tempAdapter, let rawHandshake = tempHandshake else {
+            if let h = tempHandshake { rsd_handshake_free(h) }
+            if let a = tempAdapter { adapter_free(a) }
+            return ok
+        }
+
+        // remote_server_connect_rsd 無條件接管 rawAdapter 與 rawHandshake 生命週期，不可再次手動釋放
         var tempServer: OpaquePointer?
-        if let remoteServerError = remote_server_connect_rsd(tempAdapter, tempHandshake, &tempServer) {
+        if let remoteServerError = remote_server_connect_rsd(rawAdapter, rawHandshake, &tempServer) {
             idevice_error_free(remoteServerError)
-            rsd_handshake_free(tempHandshake)
-            adapter_free(tempAdapter)
             return ok
         }
         guard let tempServer else {
-            rsd_handshake_free(tempHandshake)
-            adapter_free(tempAdapter)
             return ok
         }
 
@@ -303,8 +345,6 @@ enum LocationEngine {
         if let simError = location_simulation_new(tempServer, &tempSim) {
             idevice_error_free(simError)
             remote_server_free(tempServer)
-            rsd_handshake_free(tempHandshake)
-            adapter_free(tempAdapter)
             return ok
         }
 
@@ -313,8 +353,7 @@ enum LocationEngine {
             if let err { idevice_error_free(err) }
             location_simulation_free(tempSim)
         }
-        rsd_handshake_free(tempHandshake)
-        adapter_free(tempAdapter)
+        remote_server_free(tempServer)
         return ok
     }
 }

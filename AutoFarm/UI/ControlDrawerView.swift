@@ -227,8 +227,8 @@ public struct ControlDrawerView: View {
                 let customName = saveLocationNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !customName.isEmpty {
                     db.addLocation(name: customName, latitude: lat, longitude: lng)
-                    if let lastId = db.savedLocations.last?.id {
-                        db.useLocation(id: lastId)
+                    if let firstId = db.savedLocations.first?.id {
+                        db.useLocation(id: firstId)
                     }
                     session.showToast("已儲存座標：\(customName)")
                 } else {
@@ -242,8 +242,8 @@ public struct ControlDrawerView: View {
                         let finalName = geoName.isEmpty ? String(format: "目前位置 (%.4f, %.4f)", lat, lng) : geoName
                         DispatchQueue.main.async {
                             self.db.addLocation(name: finalName, latitude: lat, longitude: lng)
-                            if let lastId = self.db.savedLocations.last?.id {
-                                self.db.useLocation(id: lastId)
+                            if let firstId = self.db.savedLocations.first?.id {
+                                self.db.useLocation(id: firstId)
                             }
                             self.session.showToast("已儲存座標：\(finalName)")
                         }
@@ -254,7 +254,7 @@ public struct ControlDrawerView: View {
         }
         .fileImporter(
             isPresented: $isBackupImporterPresented,
-            allowedContentTypes: [UTType.json, UTType.data, UTType.plainText],
+            allowedContentTypes: [UTType.json, UTType.zip, UTType.data, UTType.plainText, UTType.item],
             allowsMultipleSelection: false
         ) { result in
             switch result {

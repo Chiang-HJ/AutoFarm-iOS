@@ -22,6 +22,24 @@ public struct RouteProgress: Codable, Identifiable {
         return formatter.string(from: date)
     }
 
+    /// 統一換算為使用者視角的基準航點／花苞／果實編號 (1-based) 與總數，避免混用展開後節點數
+    public var displayProgressPoint: (current: Int, total: Int) {
+        guard !routePoints.isEmpty else { return (1, max(totalPoints, 1)) }
+        let safeIdx = min(max(currentRouteIndex, 0), routePoints.count - 1)
+        let baseCount = (basePoints?.isEmpty == false) ? basePoints!.count : totalPoints
+        if executionMode == 1, let fIdx = routePoints[safeIdx].flowerIndex {
+            let tot = routePoints[safeIdx].totalFlowers ?? max(baseCount, 1)
+            return (min(max(fIdx, 1), max(tot, 1)), max(tot, 1))
+        } else if executionMode == 2, let frIdx = routePoints[safeIdx].fruitIndex {
+            let tot = routePoints[safeIdx].totalFruits ?? max(baseCount, 1)
+            return (min(max(frIdx, 1), max(tot, 1)), max(tot, 1))
+        } else if executionMode == 0, let bp = basePoints, !bp.isEmpty {
+            let cur = safeIdx < bp.count ? (safeIdx + 1) : 1
+            return (cur, bp.count)
+        }
+        return (safeIdx + 1, max(routePoints.count, 1))
+    }
+
     public init(
         routeName: String,
         currentLoop: Int,

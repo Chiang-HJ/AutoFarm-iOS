@@ -149,6 +149,40 @@ public final class VolumeButtonManager: NSObject, ObservableObject {
         }
     }
 
+    /// 路線開跑前重新套用靜音/滿格 0.005/0.995 邊界緩衝，確保第二趟起音量鍵減/加仍可觸發
+    public func prepareForActiveRoute() {
+        guard isEnabled else { return }
+        if !isObserving {
+            startMonitoring()
+            return
+        }
+        let applyBoundary = {
+            let current = AVAudioSession.sharedInstance().outputVolume
+            if current <= 0.005 {
+                self.currentUserVolume = 0.005
+                self.isResetting = true
+                self.setSystemVolume(0.005)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    self.isResetting = false
+                }
+            } else if current >= 0.995 {
+                self.currentUserVolume = 0.995
+                self.isResetting = true
+                self.setSystemVolume(0.995)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    self.isResetting = false
+                }
+            } else {
+                self.currentUserVolume = current
+            }
+        }
+        if Thread.isMainThread {
+            applyBoundary()
+        } else {
+            DispatchQueue.main.async(execute: applyBoundary)
+        }
+    }
+
     public func startMonitoring() {
         guard !isObserving else { return }
 
@@ -202,9 +236,9 @@ public final class VolumeButtonManager: NSObject, ObservableObject {
         let now = Date().timeIntervalSinceReferenceDate
         let session = AutoFarmSession.shared
 
-        // 1. 條件過濾：若未開啟音量控制、無運行中路線或處於暫停/未模擬狀態，完全不攔截，正常調整音量
-        let isRouteActive = isEnabled && session.isSimulatingLocation && !session.isRoutePaused && !session.routePoints.isEmpty
-        guard isRouteActive else {
+        // 1. 條件過濾：無運行中路線或未處於模擬狀態時，完全不攔截，正常調整音量
+        let hasRouteContext = isEnabled && session.isSimulatingLocation && !session.routePoints.isEmpty
+        guard hasRouteContext else {
             self.currentUserVolume = newVolume
             return
         }
@@ -222,6 +256,15 @@ public final class VolumeButtonManager: NSObject, ObservableObject {
 
         let isUp = (newVolume > currentUserVolume)
         let isDown = (newVolume < currentUserVolume)
+
+        // 若路線已暫停：預設不攔截讓使用者正常調音量，僅當該按鍵綁定為「暫停 / 繼續巡航」時放行恢復
+        if session.isRoutePaused {
+            let mappedAction = isUp ? volumeUpAction : (isDown ? volumeDownAction : .none)
+            guard mappedAction == .togglePause else {
+                self.currentUserVolume = newVolume
+                return
+            }
+        }
 
         // 4. 連續按壓偵測：若在 0.45 秒內朝同一方向連續按壓，代表使用者正在主畫面或其他 App 連續調整音量，放行並更新基準
         let timeSinceLastPress = now - lastVolumeChangeTime

@@ -127,8 +127,8 @@ public struct PreFlightPlantingSheet: View {
                                     Text("[\(pt.index)] \(pt.name)")
                                     if pt.isCounting {
                                         Text("（倒數中）").foregroundColor(.red)
-                                    } else if !pt.planter.isEmpty {
-                                        Text("（\(pt.planter) 卡位中）").foregroundColor(.orange)
+                                    } else if pt.isOccupiedPreSlot {
+                                        Text("（\(pt.planter.isEmpty ? "他人" : pt.planter) 卡位中）").foregroundColor(.orange)
                                     } else {
                                         Text("（空閒）").foregroundColor(.green)
                                     }
@@ -145,11 +145,11 @@ public struct PreFlightPlantingSheet: View {
                                 if target.isCounting {
                                     Text("已在倒數中 (剩餘 \(target.remainingFormatted))")
                                         .foregroundColor(.red)
-                                } else if !target.planter.isEmpty {
-                                    Text("已有其他花友卡位 (\(target.planter))")
+                                } else if target.isOccupiedPreSlot {
+                                    Text("已有其他花友卡位 (\(target.planter.isEmpty ? "他人" : target.planter))")
                                         .foregroundColor(.orange)
                                 } else {
-                                    Text(" 空閒無人卡位 (可安全鎖定)")
+                                    Text("空閒無人卡位 (可安全鎖定)")
                                         .foregroundColor(.green)
                                 }
                             }

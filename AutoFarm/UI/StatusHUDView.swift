@@ -17,22 +17,26 @@ public struct StatusHUDView: View {
             if session.routePoints.isEmpty {
                 return "直線待命中"
             }
-            return "直線(\(loopName)) \(session.currentRouteIndex + 1)/\(session.routePoints.count) (第 \(session.routeCurrentLoop + 1)/\(loopTotalStr) 圈)"
+            let curDisp = session.currentDisplayIndex + 1
+            let totalDisp = max(session.displayWaypoints.count, 1)
+            return "直線(\(loopName)) \(curDisp)/\(totalDisp) (第 \(session.routeCurrentLoop + 1)/\(loopTotalStr) 圈)"
         case 1:
             if session.routePoints.isEmpty {
                 return "種花待命中"
             }
             let curFlower = session.currentDisplayIndex + 1
-            let totalFlower = session.displayWaypoints.count
+            let totalFlower = max(session.displayWaypoints.count, 1)
             return "多點種花 \(curFlower)/\(totalFlower) (第 \(session.routeCurrentLoop + 1)/\(loopTotalStr) 圈)"
         case 2:
             if session.routePoints.isEmpty {
                 return "跳收果實待命中"
             }
+            let curFruit = session.currentDisplayIndex + 1
+            let totalFruit = max(session.displayWaypoints.count, 1)
             if session.cooldownRemainingSec > 0 {
-                return "跳收果實 \(session.currentRouteIndex + 1)/\(session.routePoints.count) (冷卻 \(session.cooldownRemainingSec)s)"
+                return "跳收果實 \(curFruit)/\(totalFruit) (冷卻 \(session.cooldownRemainingSec)s)"
             }
-            return "跳收果實 \(session.currentRouteIndex + 1)/\(session.routePoints.count) (第 \(session.routeCurrentLoop + 1)/\(loopTotalStr) 圈)"
+            return "跳收果實 \(curFruit)/\(totalFruit) (第 \(session.routeCurrentLoop + 1)/\(loopTotalStr) 圈)"
         case 3:
             return "同心圓種花 \(session.currentRouteIndex + 1)/\(session.routePoints.count)"
         default:

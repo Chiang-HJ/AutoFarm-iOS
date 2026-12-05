@@ -108,13 +108,13 @@ public final class AutoFarmSession: ObservableObject {
 
     // 是否顯示虛擬方向盤/搖桿 (使用者設定開關，預設為 true，持久化至 UserDefaults)
     @Published public var isJoystickVisible: Bool = {
-        if UserDefaults.standard.object(forKey: Self.kShowJoystickKey) != nil {
-            return UserDefaults.standard.bool(forKey: Self.kShowJoystickKey)
+        if UserDefaults.standard.object(forKey: AutoFarmSession.kShowJoystickKey) != nil {
+            return UserDefaults.standard.bool(forKey: AutoFarmSession.kShowJoystickKey)
         }
         return true
     }() {
         didSet {
-            UserDefaults.standard.set(isJoystickVisible, forKey: Self.kShowJoystickKey)
+            UserDefaults.standard.set(isJoystickVisible, forKey: AutoFarmSession.kShowJoystickKey)
         }
     }
 
@@ -123,7 +123,7 @@ public final class AutoFarmSession: ObservableObject {
 
     // Tuning & Pairing (持久化 deviceIP，並隨 PairingStore 自動同步憑證路徑)
     @Published public var deviceIP: String = {
-        let saved = UserDefaults.standard.string(forKey: Self.kDeviceIPKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let saved = UserDefaults.standard.string(forKey: AutoFarmSession.kDeviceIPKey)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return saved.isEmpty ? "10.7.1.1" : saved
     }() {
         didSet {
@@ -133,7 +133,7 @@ public final class AutoFarmSession: ObservableObject {
                 return
             }
             if !trimmed.isEmpty {
-                UserDefaults.standard.set(trimmed, forKey: Self.kDeviceIPKey)
+                UserDefaults.standard.set(trimmed, forKey: AutoFarmSession.kDeviceIPKey)
             }
         }
     }

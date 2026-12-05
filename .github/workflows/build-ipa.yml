@@ -40,8 +40,16 @@ jobs:
             SYMROOT=$PWD/build 2>&1 | tee build.log || {
               echo "## Build Error Summary" >> $GITHUB_STEP_SUMMARY
               echo '```text' >> $GITHUB_STEP_SUMMARY
-              grep -C 3 -i "error:" build.log | tail -n 60 >> $GITHUB_STEP_SUMMARY
+              grep -C 3 -i "error:" build.log | tail -n 60 >> $GITHUB_STEP_SUMMARY || true
               echo '```' >> $GITHUB_STEP_SUMMARY
+              { grep -iE "(error:|fatal error:|undefined symbol|ld: |command .* failed|\*\* BUILD FAILED \*\*)" build.log || tail -n 9 build.log; } | head -n 9 | while IFS= read -r line; do
+                clean=$(printf '%s' "$line" | tr -d '\r' | sed 's/%/%25/g')
+                echo "::error::$clean"
+              done
+              tail_err=$( { grep -A 2 -iE "(error:|undefined symbol|ld: |command .* failed)" build.log || tail -n 15 build.log; } | tail -n 15 | tr '\n' '|' | tr -d '\r' | sed 's/%/%25/g')
+              if [ -n "$tail_err" ]; then
+                echo "::error::TAIL_SUMMARY: $tail_err"
+              fi
               exit 1
             }
 

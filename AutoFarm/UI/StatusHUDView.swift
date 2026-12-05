@@ -38,6 +38,9 @@ public struct StatusHUDView: View {
             }
             return "跳收果實 \(curFruit)/\(totalFruit) (第 \(session.routeCurrentLoop + 1)/\(loopTotalStr) 圈)"
         case 3:
+            if session.routePoints.isEmpty {
+                return "同心圓種花待命中"
+            }
             return "同心圓種花 \(session.currentRouteIndex + 1)/\(session.routePoints.count)"
         default:
             return "手動搖桿"

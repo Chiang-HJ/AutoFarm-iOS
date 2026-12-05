@@ -133,7 +133,7 @@ public struct RouteModeConfigSheet: View {
             }
 
             Section(header: Text("防封鎖短距冷卻")) {
-                Text("系統自動套用寶可夢短距離冷卻階梯 (0~7秒)，跳點之間自動倒數防風控。")
+                Text("系統自動套用皮克敏短距離冷卻階梯 (0~7秒)，跳點之間自動倒數防風控。")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -142,6 +142,8 @@ public struct RouteModeConfigSheet: View {
 
     // MARK: - 儲存並出發
     private func confirmAndStart() {
+        let clampedDist = min(max(fruitWalkDistance, 20.0), 300.0)
+        fruitWalkDistance = clampedDist
         savePreferences()
 
         let flowerConfig = flowerSettings
@@ -154,7 +156,7 @@ public struct RouteModeConfigSheet: View {
         }
 
         let targetLoops = (selectedMode == 0) ? linearLoops : (selectedMode == 1 ? 0 : fruitLoops)
-        onStart(selectedMode, linearLoopMode, targetLoops, flowerConfig, fruitWalkDistance)
+        onStart(selectedMode, linearLoopMode, targetLoops, flowerConfig, clampedDist)
         dismiss()
     }
 
@@ -164,7 +166,7 @@ public struct RouteModeConfigSheet: View {
         ud.set(selectedMode, forKey: "cfg_selectedMode")
         ud.set(linearLoopMode == .closedLoop ? 1 : 0, forKey: "cfg_linearLoopMode")
         ud.set(linearLoops, forKey: "cfg_linearLoops")
-        ud.set(fruitWalkDistance, forKey: "cfg_fruitWalkDistance")
+        FruitDistancePreference.save(fruitWalkDistance)
         ud.set(fruitLoops, forKey: "cfg_fruitLoops")
         MultiFlowerSettings.save(flowerSettings)
     }
@@ -175,10 +177,11 @@ public struct RouteModeConfigSheet: View {
             selectedMode = ud.integer(forKey: "cfg_selectedMode")
             linearLoopMode = ud.integer(forKey: "cfg_linearLoopMode") == 1 ? .closedLoop : .teleportToStart
             linearLoops = ud.integer(forKey: "cfg_linearLoops")
-            fruitWalkDistance = ud.double(forKey: "cfg_fruitWalkDistance") > 0 ? ud.double(forKey: "cfg_fruitWalkDistance") : 80.0
+            fruitWalkDistance = FruitDistancePreference.load()
             fruitLoops = ud.integer(forKey: "cfg_fruitLoops")
         } else {
             selectedMode = 1
+            fruitWalkDistance = FruitDistancePreference.load()
         }
         flowerSettings = MultiFlowerSettings.loadSaved()
     }

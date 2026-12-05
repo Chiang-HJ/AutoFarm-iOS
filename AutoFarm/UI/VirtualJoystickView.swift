@@ -5,6 +5,7 @@ public struct VirtualJoystickView: View {
     @ObservedObject var session = AutoFarmSession.shared
 
     @State private var dragOffset: CGSize = .zero
+    @State private var hasTriggeredDragHandshake: Bool = false
     private let outerRadius: CGFloat = 55.0
     private let thumbRadius: CGFloat = 24.0
 
@@ -73,7 +74,8 @@ public struct VirtualJoystickView: View {
                                 var geoBearing = (angleRad * 180.0 / .pi) + 90.0
                                 if geoBearing < 0 { geoBearing += 360.0 }
 
-                                if intensity > 0 && !session.hasTestedHandshake {
+                                if intensity > 0 && !session.hasTestedHandshake && !hasTriggeredDragHandshake {
+                                    hasTriggeredDragHandshake = true
                                     session.ensureHandshakeVerified(actionName: "虛擬方向盤") {}
                                 }
 
@@ -81,6 +83,7 @@ public struct VirtualJoystickView: View {
                                 session.joystickIntensity = intensity
                             }
                             .onEnded { _ in
+                                hasTriggeredDragHandshake = false
                                 if !session.isJoystickLocked {
                                     withAnimation(.spring(response: 0.25, dampingFraction: 0.6)) {
                                         self.dragOffset = .zero

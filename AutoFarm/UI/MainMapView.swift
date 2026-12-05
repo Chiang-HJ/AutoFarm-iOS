@@ -57,7 +57,7 @@ public struct MainMapView: UIViewRepresentable {
         // 2. 相機路線全覽
         if session.cameraRouteBoundsTrigger != context.coordinator.lastCameraRouteBoundsTrigger {
             context.coordinator.lastCameraRouteBoundsTrigger = session.cameraRouteBoundsTrigger
-            let pointsToFit = !session.originalBasePoints.isEmpty ? session.originalBasePoints : session.routePoints
+            let pointsToFit = (!session.originalBasePoints.isEmpty ? session.originalBasePoints : session.routePoints).filter { $0.isValidCoordinate }
             if !pointsToFit.isEmpty {
                 var zoomRect = MKMapRect.null
                 for node in pointsToFit {
@@ -89,13 +89,15 @@ public struct MainMapView: UIViewRepresentable {
         let displayCount = waypoints.count
         let currentDisplayIdx = session.currentDisplayIndex
 
-        if context.coordinator.cachedRouteCount != displayCount ||
+        if context.coordinator.cachedWaypoints != waypoints ||
            context.coordinator.cachedRouteName != session.activeRouteName ||
-           context.coordinator.cachedCurrentIndex != currentDisplayIdx {
-            
-            context.coordinator.cachedRouteCount = displayCount
+           context.coordinator.cachedCurrentIndex != currentDisplayIdx ||
+           context.coordinator.cachedExecutionMode != session.executionMode {
+
+            context.coordinator.cachedWaypoints = waypoints
             context.coordinator.cachedRouteName = session.activeRouteName
             context.coordinator.cachedCurrentIndex = currentDisplayIdx
+            context.coordinator.cachedExecutionMode = session.executionMode
 
             // 移除舊航點標記
             let oldWaypoints = mapView.annotations.filter { $0 is WaypointAnnotation }
@@ -126,10 +128,10 @@ public struct MainMapView: UIViewRepresentable {
         let baseCount = waypoints.count
 
         if context.coordinator.cachedOverlayRouteName != routeName ||
-           context.coordinator.cachedOverlayPointsCount != baseCount {
-            
+           context.coordinator.cachedOverlayWaypoints != waypoints {
+
             context.coordinator.cachedOverlayRouteName = routeName
-            context.coordinator.cachedOverlayPointsCount = baseCount
+            context.coordinator.cachedOverlayWaypoints = waypoints
 
             if let oldPolyline = context.coordinator.currentPolyline {
                 mapView.removeOverlay(oldPolyline)
@@ -149,9 +151,9 @@ public struct MainMapView: UIViewRepresentable {
         let targetFlowerIdx = isFlowerMode ? currentDisplayIdx : -1
 
         if context.coordinator.cachedOverlayFlowerIndex != targetFlowerIdx ||
-           context.coordinator.cachedOverlayBaseCount != baseCount {
+           context.coordinator.cachedOverlayCircleWaypoints != waypoints {
             context.coordinator.cachedOverlayFlowerIndex = targetFlowerIdx
-            context.coordinator.cachedOverlayBaseCount = baseCount
+            context.coordinator.cachedOverlayCircleWaypoints = waypoints
 
             if !context.coordinator.currentCircles.isEmpty {
                 mapView.removeOverlays(context.coordinator.currentCircles)
@@ -226,17 +228,18 @@ public struct MainMapView: UIViewRepresentable {
         var currentLocationAnnotation: MKPointAnnotation?
         var lastCameraCenterTrigger: Int = 0
         var lastCameraRouteBoundsTrigger: Int = 0
-        var cachedRouteCount: Int = -1
+        var cachedWaypoints: [RouteNode] = []
         var cachedRouteName: String = ""
         var cachedCurrentIndex: Int = -1
+        var cachedExecutionMode: Int = -1
 
         // 快取覆蓋層物件，杜絕每 100ms 摧毀重建 GPU 緩衝區
         var currentPolyline: MKPolyline?
         var currentCircles: [MKCircle] = []
         var cachedOverlayRouteName: String = ""
-        var cachedOverlayPointsCount: Int = -1
+        var cachedOverlayWaypoints: [RouteNode] = []
         var cachedOverlayFlowerIndex: Int = -1
-        var cachedOverlayBaseCount: Int = -1
+        var cachedOverlayCircleWaypoints: [RouteNode] = []
 
         // 快取觀測站花田圖層
         var cachedStationPointsCount: Int = -1
@@ -254,22 +257,8 @@ public struct MainMapView: UIViewRepresentable {
         }
 
         public func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
-            if let stationPoly = overlay as? StationPolygon {
-                let renderer = MKPolygonRenderer(polygon: stationPoly)
-                let pt = stationPoly.point!
-                let color: UIColor = pt.isCounting ? .systemRed : (pt.isOccupiedPreSlot ? .systemOrange : .systemGreen)
-                renderer.fillColor = color.withAlphaComponent(0.18)
-                renderer.strokeColor = color.withAlphaComponent(0.7)
-                renderer.lineWidth = 1.5
-                return renderer
-            } else if let stationCircle = overlay as? StationCircle {
-                let renderer = MKCircleRenderer(circle: stationCircle)
-                let pt = stationCircle.point!
-                let color: UIColor = pt.isCounting ? .systemRed : (pt.isOccupiedPreSlot ? .systemOrange : .systemGreen)
-                renderer.fillColor = color.withAlphaComponent(0.18)
-                renderer.strokeColor = color.withAlphaComponent(0.7)
-                renderer.lineWidth = 1.5
-                return renderer
+            if let stationRenderer = StationMapHelper.renderer(for: overlay) {
+                return stationRenderer
             } else if let polyline = overlay as? MKPolyline {
                 let renderer = MKPolylineRenderer(polyline: polyline)
                 renderer.strokeColor = UIColor.systemBlue
@@ -318,8 +307,8 @@ public struct MainMapView: UIViewRepresentable {
                 } else {
                     view?.annotation = annotation
                 }
-                view?.glyphText = badge.point.name.replacingOccurrences(of: "印", with: "")
-                view?.markerTintColor = badge.point.isCounting ? .systemRed : (badge.point.isOccupiedPreSlot ? .systemOrange : .systemGreen)
+                view?.glyphText = badge.point.displayBadgeNumber
+                view?.markerTintColor = StationMapHelper.markerColor(for: badge.point)
                 view?.displayPriority = .defaultLow
                 return view
             }
@@ -377,46 +366,9 @@ public struct MainMapView: UIViewRepresentable {
         @objc func handleTap(_ gesture: UITapGestureRecognizer) {
             guard let mapView = gesture.view as? MKMapView else { return }
             let touchPoint = gesture.location(in: mapView)
-            // 優先讓路線航點數字球、目前位置圖標與名牌標記接收點擊，避免被下方花田多邊形搶走
-            for anno in mapView.annotations {
-                let annoPt = mapView.convert(anno.coordinate, toPointTo: mapView)
-                if hypot(touchPoint.x - annoPt.x, touchPoint.y - annoPt.y) <= 24.0 {
-                    return
-                }
+            if let stationPoint = StationMapHelper.hitTestStationPoint(in: mapView, at: touchPoint) {
+                parent.onSelectStationPoint?(stationPoint)
             }
-            let touchCoord = mapView.convert(touchPoint, toCoordinateFrom: mapView)
-            let touchMapPoint = MKMapPoint(touchCoord)
-
-            for overlay in mapView.overlays.reversed() {
-                if let polygon = overlay as? StationPolygon {
-                    if polygon.boundingMapRect.contains(touchMapPoint) && pointInPolygon(point: touchCoord, polygon: polygon.polygonCoordinates) {
-                        parent.onSelectStationPoint?(polygon.point)
-                        return
-                    }
-                } else if let circle = overlay as? StationCircle {
-                    let dist = EngineMath.getDistance(lat1: touchCoord.latitude, lon1: touchCoord.longitude, lat2: circle.coordinate.latitude, lon2: circle.coordinate.longitude)
-                    if dist <= circle.radius {
-                        parent.onSelectStationPoint?(circle.point)
-                        return
-                    }
-                }
-            }
-        }
-
-        private func pointInPolygon(point: CLLocationCoordinate2D, polygon: [CLLocationCoordinate2D]) -> Bool {
-            guard polygon.count >= 3 else { return false }
-            var isInside = false
-            var j = polygon.count - 1
-            for i in 0..<polygon.count {
-                if (polygon[i].longitude < point.longitude && polygon[j].longitude >= point.longitude ||
-                    polygon[j].longitude < point.longitude && polygon[i].longitude >= point.longitude) {
-                    if (polygon[i].latitude + (point.longitude - polygon[i].longitude) / (polygon[j].longitude - polygon[i].longitude) * (polygon[j].latitude - polygon[i].latitude) < point.latitude) {
-                        isInside.toggle()
-                    }
-                }
-                j = i
-            }
-            return isInside
         }
     }
 }

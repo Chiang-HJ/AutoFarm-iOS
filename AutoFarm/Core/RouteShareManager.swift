@@ -1,6 +1,5 @@
 import Foundation
 import UIKit
-import zlib
 
 public enum GpxFormat: String, CaseIterable, Identifiable {
     case joystick = "JOYSTICK"
@@ -51,103 +50,28 @@ public struct GofileUploadResponse {
     }
 }
 
-// MARK: - 純 Swift 輕量標準 ZIP 壓縮產生器 (零第三方依賴)
-public struct ZipEntryItem {
-    public let name: String
-    public let data: Data
-
-    public init(name: String, data: Data) {
-        self.name = name
-        self.data = data
-    }
-}
-
-public final class SimpleZipWriter {
-    public static func createZip(entries: [ZipEntryItem]) -> Data {
-        var body = Data()
-        var centralDirectory = Data()
-
-        // 2026-10-18 12:00:00 DOS 時間
-        let dosTime: UInt16 = (12 << 11) | (0 << 5) | (0 >> 1)
-        let dosDate: UInt16 = ((2026 - 1980) << 9) | (10 << 5) | 18
-
-        for entry in entries {
-            let offset = UInt32(body.count)
-            let nameBytes = entry.name.data(using: .utf8) ?? Data()
-            let nameLength = UInt16(nameBytes.count)
-            let uncompSize = UInt32(entry.data.count)
-
-            let crc: UInt32 = entry.data.withUnsafeBytes { rawBuffer in
-                guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: Bytef.self) else { return 0 }
-                return UInt32(crc32(0, base, uInt(entry.data.count)))
-            }
-
-            // 1. Local File Header
-            var local = Data()
-            local.append(contentsOf: [0x50, 0x4b, 0x03, 0x04]) // PK\x03\x04
-            local.append(contentsOf: withUnsafeBytes(of: UInt16(20).littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) }) // Store
-            local.append(contentsOf: withUnsafeBytes(of: dosTime.littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: dosDate.littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: crc.littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: uncompSize.littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: uncompSize.littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: nameLength.littleEndian) { Array($0) })
-            local.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            local.append(nameBytes)
-
-            body.append(local)
-            body.append(entry.data)
-
-            // 2. Central Directory Header
-            var cd = Data()
-            cd.append(contentsOf: [0x50, 0x4b, 0x01, 0x02]) // PK\x01\x02
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(20).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(20).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: dosTime.littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: dosDate.littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: crc.littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: uncompSize.littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: uncompSize.littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: nameLength.littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: UInt32(0).littleEndian) { Array($0) })
-            cd.append(contentsOf: withUnsafeBytes(of: offset.littleEndian) { Array($0) })
-            cd.append(nameBytes)
-
-            centralDirectory.append(cd)
-        }
-
-        let cdOffset = UInt32(body.count)
-        let cdSize = UInt32(centralDirectory.count)
-        let entryCount = UInt16(entries.count)
-
-        // 3. End of Central Directory (EOCD)
-        var eocd = Data()
-        eocd.append(contentsOf: [0x50, 0x4b, 0x05, 0x06]) // PK\x05\x06
-        eocd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-        eocd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-        eocd.append(contentsOf: withUnsafeBytes(of: entryCount.littleEndian) { Array($0) })
-        eocd.append(contentsOf: withUnsafeBytes(of: entryCount.littleEndian) { Array($0) })
-        eocd.append(contentsOf: withUnsafeBytes(of: cdSize.littleEndian) { Array($0) })
-        eocd.append(contentsOf: withUnsafeBytes(of: cdOffset.littleEndian) { Array($0) })
-        eocd.append(contentsOf: withUnsafeBytes(of: UInt16(0).littleEndian) { Array($0) })
-
-        var res = Data()
-        res.append(body)
-        res.append(centralDirectory)
-        res.append(eocd)
-        return res
-    }
-}
-
 public final class RouteShareManager {
+    private static let gpxDateFormatter: DateFormatter = {
+        let sdf = DateFormatter()
+        sdf.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
+        sdf.timeZone = TimeZone(secondsFromGMT: 0)
+        return sdf
+    }()
+
+    public static func sanitizeFilename(_ raw: String) -> String {
+        var clean = raw.replacingOccurrences(of: "..", with: "_")
+        let illegal = CharacterSet(charactersIn: "\\/:*?\"<>|\r\n\t")
+        clean = clean.components(separatedBy: illegal).joined(separator: "_")
+        clean = clean.trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? "route" : clean
+    }
+
+    private static func sanitizeHeaderFieldValue(_ raw: String) -> String {
+        raw.replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\"", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 
     // MARK: - GPX XML 產生器
     public static func generateGpx(points: [RouteNode], format: GpxFormat, routeName: String) -> String {
@@ -161,11 +85,7 @@ public final class RouteShareManager {
 
         """
 
-        let sdf = DateFormatter()
-        sdf.dateFormat = "yyyy-MM-dd'T'HH:mm:ss'Z'"
-        sdf.timeZone = TimeZone(secondsFromGMT: 0)
         let baseTime = Date()
-
         if format.isTrack {
             xml += """
               <trk>
@@ -173,8 +93,8 @@ public final class RouteShareManager {
                 <trkseg>
 
             """
-            for (i, pt) in points.enumerated() {
-                let timeStr = sdf.string(from: baseTime.addingTimeInterval(Double(i) * 3.0))
+            for (i, pt) in points.enumerated() where pt.isValidCoordinate {
+                let timeStr = gpxDateFormatter.string(from: baseTime.addingTimeInterval(Double(i) * 3.0))
                 xml += """
                       <trkpt lat="\(String(format: "%.7f", pt.lat))" lon="\(String(format: "%.7f", pt.lng))">
                         <time>\(timeStr)</time>
@@ -188,7 +108,7 @@ public final class RouteShareManager {
             </gpx>
             """
         } else {
-            for (i, pt) in points.enumerated() {
+            for (i, pt) in points.enumerated() where pt.isValidCoordinate {
                 let nodeName = pt.label != nil && !pt.label!.isEmpty ? escapeXml(pt.label!) : "P\(i + 1)"
                 xml += "  <wpt lat=\"\(String(format: "%.7f", pt.lat))\" lon=\"\(String(format: "%.7f", pt.lng))\"><name>\(nodeName)</name></wpt>\n"
             }
@@ -199,21 +119,21 @@ public final class RouteShareManager {
 
     // MARK: - 全格式 ZIP 懶人包產生
     public static func generateAllFormatsZip(points: [RouteNode], routeName: String, originalJson: String = "") -> Data {
+        let safeBase = sanitizeFilename(routeName)
         var entries: [ZipEntryItem] = []
 
         for fmt in GpxFormat.allCases {
             let gpxText = generateGpx(points: points, format: fmt, routeName: routeName)
             if let data = gpxText.data(using: .utf8) {
-                entries.append(ZipEntryItem(name: "\(routeName)\(fmt.suffix).gpx", data: data))
+                entries.append(ZipEntryItem(name: "\(safeBase)\(fmt.suffix).gpx", data: data))
             }
         }
 
-        // 附帶 AutoFarm 原生 route.json 格式
         let jsonContent: String
         if !originalJson.isEmpty {
             jsonContent = originalJson
         } else {
-            let simpleNodes = points.map { ["lat": $0.lat, "lng": $0.lng, "label": $0.label ?? ""] }
+            let simpleNodes = points.filter { $0.isValidCoordinate }.map { ["lat": $0.lat, "lng": $0.lng, "label": $0.label ?? ""] }
             if let jd = try? JSONSerialization.data(withJSONObject: simpleNodes, options: .prettyPrinted),
                let js = String(data: jd, encoding: .utf8) {
                 jsonContent = js
@@ -222,58 +142,81 @@ public final class RouteShareManager {
             }
         }
         if let jData = jsonContent.data(using: .utf8) {
-            entries.append(ZipEntryItem(name: "\(routeName).route.json", data: jData))
+            entries.append(ZipEntryItem(name: "\(safeBase).route.json", data: jData))
         }
 
-        return SimpleZipWriter.createZip(entries: entries)
+        return ZipArchive.createZip(entries: entries)
     }
 
-    // MARK: - 系統原生檔案分享面板
-    public static func shareFile(fileURL: URL, from viewController: UIViewController? = nil) {
-        let activityVC = UIActivityViewController(activityItems: [fileURL], applicationActivities: nil)
-        let presenter = viewController ?? UIApplication.shared.connectedScenes
+    // MARK: - 系統原生檔案分享面板（永遠從最上層 presentedViewController 展示，避免在 .sheet 內靜默失敗）
+    private static func topMostViewController() -> UIViewController? {
+        let root = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
             .flatMap { $0.windows }
             .first { $0.isKeyWindow }?
             .rootViewController
-
-        if let popover = activityVC.popoverPresentationController {
-            popover.sourceView = presenter?.view
-            popover.sourceRect = CGRect(x: UIScreen.main.bounds.midX, y: UIScreen.main.bounds.midY, width: 0, height: 0)
-            popover.permittedArrowDirections = []
+        var top = root
+        while let presented = top?.presentedViewController {
+            top = presented
         }
-        presenter?.present(activityVC, animated: true)
+        return top
+    }
+
+    public static func shareFile(fileURL: URL, from viewController: UIViewController? = nil) {
+        shareItems([fileURL], from: viewController)
     }
 
     public static func shareItems(_ items: [Any], from viewController: UIViewController? = nil) {
-        let activityVC = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        let presenter = viewController ?? UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-            .flatMap { $0.windows }
-            .first { $0.isKeyWindow }?
-            .rootViewController
-
-        if let popover = activityVC.popoverPresentationController {
-            popover.sourceView = presenter?.view
-            popover.sourceRect = CGRect(x: UIScreen.main.bounds.midX, y: UIScreen.main.bounds.midY, width: 0, height: 0)
-            popover.permittedArrowDirections = []
+        let present = {
+            let activityVC = UIActivityViewController(activityItems: items, applicationActivities: nil)
+            let presenter = viewController ?? topMostViewController()
+            if let popover = activityVC.popoverPresentationController {
+                popover.sourceView = presenter?.view
+                popover.sourceRect = CGRect(x: UIScreen.main.bounds.midX, y: UIScreen.main.bounds.midY, width: 0, height: 0)
+                popover.permittedArrowDirections = []
+            }
+            presenter?.present(activityVC, animated: true)
         }
-        presenter?.present(activityVC, animated: true)
+        if Thread.isMainThread {
+            present()
+        } else {
+            DispatchQueue.main.async(execute: present)
+        }
     }
 
-    public static func shareZipFile(data: Data, routeName: String) {
-        let cleanName = routeName.replacingOccurrences(of: ".zip", with: "")
+    @discardableResult
+    public static func shareZipFile(data: Data, routeName: String) -> Bool {
+        let cleanName = sanitizeFilename(routeName.replacingOccurrences(of: ".zip", with: ""))
         let fileName = "\(cleanName)_全格式懶人包.zip"
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         do {
-            try data.write(to: tempURL)
+            try data.write(to: tempURL, options: .atomic)
             shareFile(fileURL: tempURL)
+            return true
         } catch {
-            print("Failed to save zip file: \(error)")
+            return false
         }
     }
 
-    // MARK: - Gofile 雲端上傳 (支援 Account Token、FolderId 與訪客上傳)
+    // MARK: - Gofile 雲端上傳 (支援動態 Server 探詢、Account Token、FolderId 與訪客上傳)
+    private static func resolveGofileUploadURL() async -> URL {
+        if let serverApiUrl = URL(string: "https://api.gofile.io/servers") {
+            var req = URLRequest(url: serverApiUrl)
+            req.timeoutInterval = 8.0
+            if let (data, resp) = try? await URLSession.shared.data(for: req),
+               let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let dataObj = json["data"] as? [String: Any],
+               let servers = dataObj["servers"] as? [[String: Any]],
+               let firstName = servers.first?["name"] as? String,
+               !firstName.isEmpty,
+               let uploadUrl = URL(string: "https://\(firstName).gofile.io/contents/uploadfile") {
+                return uploadUrl
+            }
+        }
+        return URL(string: "https://upload.gofile.io/uploadFile")!
+    }
+
     public static func uploadToGofile(
         fileName: String,
         fileData: Data,
@@ -284,39 +227,32 @@ public final class RouteShareManager {
         onProgress?("正在連線 Gofile 伺服器...")
 
         let boundary = "Boundary\(Int(Date().timeIntervalSince1970 * 1000))\(Int.random(in: 1000...9999))"
-        guard let url = URL(string: "https://upload.gofile.io/uploadFile") else {
-            throw URLError(.badURL)
-        }
+        let url = await resolveGofileUploadURL()
+
+        let safeFileName = sanitizeHeaderFieldValue(sanitizeFilename(fileName))
+        let cleanToken = token.map { sanitizeHeaderFieldValue($0) } ?? ""
+        let cleanFolderId = folderId.map { sanitizeHeaderFieldValue($0) } ?? ""
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 45.0
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-
-        let cleanToken = token?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanToken = cleanToken, !cleanToken.isEmpty {
+        if !cleanToken.isEmpty {
             request.setValue("Bearer \(cleanToken)", forHTTPHeaderField: "Authorization")
         }
 
-        onProgress?("正在上傳 \(fileName)...")
+        onProgress?("正在上傳 \(safeFileName)...")
 
         var body = Data()
-        if let cleanToken = cleanToken, !cleanToken.isEmpty {
-            body.append("--\(boundary)\r\n".data(using: .utf8)!)
-            body.append("Content-Disposition: form-data; name=\"token\"\r\n\r\n".data(using: .utf8)!)
-            body.append("\(cleanToken)\r\n".data(using: .utf8)!)
-        }
-
-        let cleanFolderId = folderId?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cleanFolderId = cleanFolderId, !cleanFolderId.isEmpty {
+        if !cleanFolderId.isEmpty {
             body.append("--\(boundary)\r\n".data(using: .utf8)!)
             body.append("Content-Disposition: form-data; name=\"folderId\"\r\n\r\n".data(using: .utf8)!)
             body.append("\(cleanFolderId)\r\n".data(using: .utf8)!)
         }
 
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
-        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(safeFileName)\"\r\n".data(using: .utf8)!)
         body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
         body.append(fileData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
@@ -325,11 +261,9 @@ public final class RouteShareManager {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw NSError(domain: "Gofile", code: -1, userInfo: [NSLocalizedDescriptionKey: "伺服器無回應"])
         }
-
         guard let respStr = String(data: data, encoding: .utf8) else {
             throw NSError(domain: "Gofile", code: -2, userInfo: [NSLocalizedDescriptionKey: "無法解析回應資料"])
         }
-
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             if respStr.contains("error-token") || respStr.contains("error-query") {
                 throw NSError(domain: "Gofile", code: -3, userInfo: [NSLocalizedDescriptionKey: "Gofile Token 無效或過期，請確認 Token 或留空匿名上傳"])
@@ -364,7 +298,7 @@ public final class RouteShareManager {
         return hypot(dxC - t * dxB, dyC - t * dyB)
     }
 
-    // MARK: - 圖論節點與資料結構 (100% 移植自 Android RouteShareUtils)
+    // MARK: - 圖論節點與資料結構
     final class InternalNode {
         let lat: Double
         let lon: Double
@@ -384,7 +318,6 @@ public final class RouteShareManager {
     struct Edge {
         let to: Int
         let weight: Double
-        let edgeV: Int
     }
 
     struct HeapNode: Comparable {
@@ -392,15 +325,12 @@ public final class RouteShareManager {
         let d: Double
 
         static func < (lhs: HeapNode, rhs: HeapNode) -> Bool {
-            return lhs.d < rhs.d
+            lhs.d < rhs.d
         }
     }
 
     final class BinaryMinHeap<T: Comparable> {
         private var elements: [T] = []
-
-        var isEmpty: Bool { elements.isEmpty }
-        var count: Int { elements.count }
 
         func push(_ item: T) {
             elements.append(item)
@@ -436,13 +366,8 @@ public final class RouteShareManager {
                 let left = 2 * parent + 1
                 let right = 2 * parent + 2
                 var candidate = parent
-
-                if left < count && elements[left] < elements[candidate] {
-                    candidate = left
-                }
-                if right < count && elements[right] < elements[candidate] {
-                    candidate = right
-                }
+                if left < count && elements[left] < elements[candidate] { candidate = left }
+                if right < count && elements[right] < elements[candidate] { candidate = right }
                 if candidate != parent {
                     elements.swapAt(parent, candidate)
                     parent = candidate
@@ -453,9 +378,14 @@ public final class RouteShareManager {
         }
     }
 
+    private struct GridKey: Hashable {
+        let x: Int
+        let y: Int
+    }
+
     final class SpatialGrid {
         let cellSize: Double
-        var cells: [String: [InternalNode]] = [:]
+        private var cells: [GridKey: [InternalNode]] = [:]
         var allPoints: [InternalNode] = []
 
         init(cellSize: Double = 0.001) {
@@ -463,28 +393,43 @@ public final class RouteShareManager {
         }
 
         func insert(_ p: InternalNode) {
+            guard p.lat.isFinite, p.lon.isFinite,
+                  (-90.0...90.0).contains(p.lat), (-180.0...180.0).contains(p.lon) else {
+                return
+            }
             allPoints.append(p)
             let x = Int(floor(p.lat / cellSize))
             let y = Int(floor(p.lon / cellSize))
-            let key = "\(x),\(y)"
-            cells[key, default: []].append(p)
+            cells[GridKey(x: x, y: y), default: []].append(p)
         }
 
         func getPointsInBounds(minLat: Double, maxLat: Double, minLon: Double, maxLon: Double) -> [InternalNode] {
-            let minX = Int(floor(minLat / cellSize))
-            let maxX = Int(floor(maxLat / cellSize))
-            let minY = Int(floor(minLon / cellSize))
-            let maxY = Int(floor(maxLon / cellSize))
-            let area = (maxX - minX + 1) * (maxY - minY + 1)
+            guard minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite,
+                  minLat <= maxLat, minLon <= maxLon else {
+                return []
+            }
+            let clampedMinLat = max(-90.0, min(90.0, minLat))
+            let clampedMaxLat = max(-90.0, min(90.0, maxLat))
+            let clampedMinLon = max(-180.0, min(180.0, minLon))
+            let clampedMaxLon = max(-180.0, min(180.0, maxLon))
 
-            if area > 100 || area < 0 {
-                return allPoints.filter { $0.lat >= minLat && $0.lat <= maxLat && $0.lon >= minLon && $0.lon <= maxLon }
+            let minX = Int(floor(clampedMinLat / cellSize))
+            let maxX = Int(floor(clampedMaxLat / cellSize))
+            let minY = Int(floor(clampedMinLon / cellSize))
+            let maxY = Int(floor(clampedMaxLon / cellSize))
+            let areaDouble = Double(maxX - minX + 1) * Double(maxY - minY + 1)
+
+            if !areaDouble.isFinite || areaDouble > 100.0 || areaDouble < 0.0 {
+                return allPoints.filter {
+                    $0.lat >= clampedMinLat && $0.lat <= clampedMaxLat &&
+                    $0.lon >= clampedMinLon && $0.lon <= clampedMaxLon
+                }
             }
 
             var result: [InternalNode] = []
             for x in minX...maxX {
                 for y in minY...maxY {
-                    if let bucket = cells["\(x),\(y)"] {
+                    if let bucket = cells[GridKey(x: x, y: y)] {
                         result.append(contentsOf: bucket)
                     }
                 }
@@ -493,13 +438,14 @@ public final class RouteShareManager {
         }
     }
 
-    // MARK: - 2-opt 最短巡迴拓撲排序
-    private static func reorderPoints(points: [RouteNode]) -> [RouteNode] {
+    // MARK: - 2-opt 最短巡迴拓撲排序 (僅接受已驗證點位)
+    private static func reorderPoints(points: [InternalNode]) -> [InternalNode] {
         let n = points.count
         guard n > 2 else { return points }
 
         var visited = Array(repeating: false, count: n)
-        var path: [RouteNode] = []
+        var path: [InternalNode] = []
+        path.reserveCapacity(n)
         var currentIdx = 0
         visited[0] = true
         path.append(points[0])
@@ -509,13 +455,11 @@ public final class RouteShareManager {
             var bestIdx = -1
             let cur = points[currentIdx]
 
-            for i in 0..<n {
-                if !visited[i] {
-                    let d = EngineMath.getDistance(lat1: cur.lat, lon1: cur.lng, lat2: points[i].lat, lon2: points[i].lng)
-                    if d < minDist {
-                        minDist = d
-                        bestIdx = i
-                    }
+            for i in 0..<n where !visited[i] {
+                let d = EngineMath.getDistance(lat1: cur.lat, lon1: cur.lon, lat2: points[i].lat, lon2: points[i].lon)
+                if d.isFinite && d < minDist {
+                    minDist = d
+                    bestIdx = i
                 }
             }
 
@@ -535,22 +479,14 @@ public final class RouteShareManager {
             for i in 0..<(n - 2) {
                 let windowEnd = min(n - 1, i + 50)
                 if (i + 2) >= windowEnd { continue }
+                let d1 = EngineMath.getDistance(lat1: path[i].lat, lon1: path[i].lon, lat2: path[i + 1].lat, lon2: path[i + 1].lon)
                 for j in (i + 2)..<windowEnd {
-                    let d1 = EngineMath.getDistance(lat1: path[i].lat, lon1: path[i].lng, lat2: path[i + 1].lat, lon2: path[i + 1].lng)
-                    let d2 = EngineMath.getDistance(lat1: path[j].lat, lon1: path[j].lng, lat2: path[j + 1].lat, lon2: path[j + 1].lng)
-                    let d3 = EngineMath.getDistance(lat1: path[i].lat, lon1: path[i].lng, lat2: path[j].lat, lon2: path[j].lng)
-                    let d4 = EngineMath.getDistance(lat1: path[i + 1].lat, lon1: path[i + 1].lng, lat2: path[j + 1].lat, lon2: path[j + 1].lng)
+                    let d2 = EngineMath.getDistance(lat1: path[j].lat, lon1: path[j].lon, lat2: path[j + 1].lat, lon2: path[j + 1].lon)
+                    let d3 = EngineMath.getDistance(lat1: path[i].lat, lon1: path[i].lon, lat2: path[j].lat, lon2: path[j].lon)
+                    let d4 = EngineMath.getDistance(lat1: path[i + 1].lat, lon1: path[i + 1].lon, lat2: path[j + 1].lat, lon2: path[j + 1].lon)
 
                     if d1 + d2 > d3 + d4 {
-                        var start = i + 1
-                        var end = j
-                        while start < end {
-                            let temp = path[start]
-                            path[start] = path[end]
-                            path[end] = temp
-                            start += 1
-                            end -= 1
-                        }
+                        path[(i + 1)...j].reverse()
                         improved = true
                     }
                 }
@@ -563,6 +499,7 @@ public final class RouteShareManager {
         pts: [InternalNode],
         allowViolation: Bool,
         grid: SpatialGrid,
+        shouldCancel: (() -> Bool)? = nil,
         onProgress: ((Float, String) -> Void)? = nil
     ) -> [RouteNode] {
         let n = pts.count
@@ -572,8 +509,8 @@ public final class RouteShareManager {
         var circleNodes: [[InternalNode]] = Array(repeating: [], count: n)
         var nodeId = 0
 
-        // 1. 空間採樣圓周點 (每 15 度採樣一個候選點，共 24 個方位)
         for i in 0..<n {
+            if shouldCancel?() == true { return [] }
             let center = pts[i]
             let cosLat = cos(center.lat * .pi / 180.0)
             let lonOffset = cosLat > 1e-6 ? 0.001 / cosLat : 180.0
@@ -619,12 +556,12 @@ public final class RouteShareManager {
             }
         }
 
+        if shouldCancel?() == true { return [] }
         onProgress?(0.15, "建立避障路徑圖 (15%)...")
 
-        // 2. 建立避障圖論邊緣 (Adjacency List)
         var adj: [[Edge]] = Array(repeating: [], count: allNodes.count)
-
         for c1 in 0..<n {
+            if shouldCancel?() == true { return [] }
             if c1 % 3 == 0 || c1 == n - 1 {
                 let p = 0.15 + (Float(c1) / Float(n)) * 0.65
                 onProgress?(p, "建立避障路徑圖 (\(Int(p * 100))%)...")
@@ -636,7 +573,7 @@ public final class RouteShareManager {
                     for v in circleNodes[c2] {
                         if c1 == c2 && u.id >= v.id { continue }
                         let maxLatRad = max(abs(u.lat), abs(v.lat)) * .pi / 180.0
-                        let cosVal = max(1e-6, cos(maxLatRad))
+                        let cosVal = max(0.05, cos(maxLatRad))
                         let dynLonOffset = 0.0007 / cosVal
                         let minLat = min(u.lat, v.lat) - 0.0007
                         let maxLat = max(u.lat, v.lat) + 0.0007
@@ -655,120 +592,116 @@ public final class RouteShareManager {
                         if edgeViolations == 0 || allowViolation {
                             let d = EngineMath.getDistance(lat1: u.lat, lon1: u.lon, lat2: v.lat, lon2: v.lon)
                             let weightU = d + Double(u.penalty + v.penalty + edgeViolations) * 100000.0
-                            adj[u.id].append(Edge(to: v.id, weight: weightU, edgeV: edgeViolations))
-                            adj[v.id].append(Edge(to: u.id, weight: weightU, edgeV: edgeViolations))
+                            adj[u.id].append(Edge(to: v.id, weight: weightU))
+                            adj[v.id].append(Edge(to: u.id, weight: weightU))
                         }
                     }
                 }
             }
         }
 
+        if shouldCancel?() == true { return [] }
         onProgress?(0.80, "搜尋最佳平滑繞路 (80%)...")
 
-        // 3. 分層 Dijkstra 最短路徑搜尋
-        var globalPath: [RouteNode] = []
-        var startCircleIdx = -1
-        for i in 0..<n {
-            if !circleNodes[i].isEmpty {
-                startCircleIdx = i
-                break
-            }
-        }
-        guard startCircleIdx != -1 else { return [] }
-
-        var currId = circleNodes[startCircleIdx][0].id
-        globalPath.append(RouteNode(lat: allNodes[currId].lat, lng: allNodes[currId].lon))
-        var lastReachedLayer = startCircleIdx
-
-        var dist = Array(repeating: Double.infinity, count: allNodes.count)
-        var prev = Array(repeating: -1, count: allNodes.count)
-
-        for targetLayer in (startCircleIdx + 1)..<n {
-            if circleNodes[targetLayer].isEmpty { continue }
-            dist = Array(repeating: Double.infinity, count: allNodes.count)
-            prev = Array(repeating: -1, count: allNodes.count)
-            dist[currId] = 0.0
-
-            let pq = BinaryMinHeap<HeapNode>()
-            pq.push(HeapNode(id: currId, d: 0.0))
-            var foundTargetId = -1
-
-            while let top = pq.pop() {
-                if allNodes[top.id].circleIdx == targetLayer {
-                    foundTargetId = top.id
-                    break
-                }
-                if top.d > dist[top.id] { continue }
-
-                for edge in adj[top.id] {
-                    let vNode = allNodes[edge.to]
-                    if vNode.circleIdx < allNodes[currId].circleIdx - 3 || vNode.circleIdx > targetLayer + 4 { continue }
-                    let newDist = top.d + edge.weight
-                    if newDist < dist[edge.to] {
-                        dist[edge.to] = newDist
-                        prev[edge.to] = top.id
-                        pq.push(HeapNode(id: edge.to, d: newDist))
-                    }
-                }
-            }
-
-            if foundTargetId != -1 {
-                var pathSegment: [RouteNode] = []
-                var step = foundTargetId
-                var safeSteps = allNodes.count
-                while step != currId && safeSteps > 0 {
-                    safeSteps -= 1
-                    pathSegment.append(RouteNode(lat: allNodes[step].lat, lng: allNodes[step].lon))
-                    if prev[step] < 0 || prev[step] >= allNodes.count { break }
-                    step = prev[step]
-                }
-                pathSegment.reverse()
-                globalPath.append(contentsOf: pathSegment)
-                currId = foundTargetId
-                lastReachedLayer = targetLayer
-            } else {
-                break
-            }
-
-            let p = 0.80 + (Float(targetLayer - startCircleIdx) / Float(n - startCircleIdx)) * 0.15
-            onProgress?(p, "搜尋最佳平滑繞路 (\(Int(p * 100))%)...")
-        }
-
+        guard let startCircleIdx = (0..<n).first(where: { !circleNodes[$0].isEmpty }) else { return [] }
         var lastHasNodesLayer = n - 1
         while lastHasNodesLayer >= 0 && circleNodes[lastHasNodesLayer].isEmpty {
             lastHasNodesLayer -= 1
         }
 
-        if lastReachedLayer == lastHasNodesLayer {
-            return globalPath
+        var dist = Array(repeating: Double.infinity, count: allNodes.count)
+        var prev = Array(repeating: -1, count: allNodes.count)
+
+        // 嘗試起始圓上所有候選方位點，避免 0 度單一點受阻導致整體無解
+        for startCandidate in circleNodes[startCircleIdx] {
+            if shouldCancel?() == true { return [] }
+            var globalPath: [RouteNode] = [RouteNode(lat: startCandidate.lat, lng: startCandidate.lon)]
+            var currId = startCandidate.id
+            var lastReachedLayer = startCircleIdx
+
+            for targetLayer in (startCircleIdx + 1)..<n {
+                if circleNodes[targetLayer].isEmpty { continue }
+                for k in 0..<dist.count {
+                    dist[k] = .infinity
+                    prev[k] = -1
+                }
+                dist[currId] = 0.0
+
+                let pq = BinaryMinHeap<HeapNode>()
+                pq.push(HeapNode(id: currId, d: 0.0))
+                var foundTargetId = -1
+
+                while let top = pq.pop() {
+                    if allNodes[top.id].circleIdx == targetLayer {
+                        foundTargetId = top.id
+                        break
+                    }
+                    if top.d > dist[top.id] { continue }
+
+                    for edge in adj[top.id] {
+                        let vNode = allNodes[edge.to]
+                        if vNode.circleIdx < allNodes[currId].circleIdx - 3 || vNode.circleIdx > targetLayer + 4 { continue }
+                        let newDist = top.d + edge.weight
+                        if newDist < dist[edge.to] {
+                            dist[edge.to] = newDist
+                            prev[edge.to] = top.id
+                            pq.push(HeapNode(id: edge.to, d: newDist))
+                        }
+                    }
+                }
+
+                if foundTargetId != -1 {
+                    var pathSegment: [RouteNode] = []
+                    var step = foundTargetId
+                    var safeSteps = allNodes.count
+                    while step != currId && safeSteps > 0 {
+                        safeSteps -= 1
+                        pathSegment.append(RouteNode(lat: allNodes[step].lat, lng: allNodes[step].lon))
+                        if prev[step] < 0 || prev[step] >= allNodes.count { break }
+                        step = prev[step]
+                    }
+                    pathSegment.reverse()
+                    globalPath.append(contentsOf: pathSegment)
+                    currId = foundTargetId
+                    lastReachedLayer = targetLayer
+                } else {
+                    break
+                }
+
+                let p = 0.80 + (Float(targetLayer - startCircleIdx) / Float(max(1, n - startCircleIdx))) * 0.15
+                onProgress?(p, "搜尋最佳平滑繞路 (\(Int(p * 100))%)...")
+            }
+
+            if lastReachedLayer == lastHasNodesLayer {
+                return globalPath
+            }
         }
         return []
     }
 
-    // MARK: - gpxshare 核心收果繞路演算法 (100% 對齊安卓版 processSmartRoute，50m 核心禁區避障)
+    // MARK: - 核心收果繞路演算法 (僅使用預先消毒之 validNodes，防止 NaN/Inf 閃退)
     public static func processSmartRoute(
         points: [RouteNode],
         minStep: Double = 100.0,
         maxStep: Double = 150.0,
         densify: Bool = true,
         attemptReorder: Bool = true,
+        shouldCancel: (() -> Bool)? = nil,
         onProgress: ((Float, String) -> Void)? = nil
     ) -> [RouteNode] {
         onProgress?(0.05, "初始化空間幾何座標...")
         var pts: [InternalNode] = []
+        var cleanRouteNodes: [RouteNode] = []
         let grid = SpatialGrid()
 
-        for p in points {
-            if p.lat.isNaN || p.lng.isNaN || p.lat.isInfinite || p.lng.isInfinite { continue }
-            if p.lat < -90.0 || p.lat > 90.0 || p.lng < -180.0 || p.lng > 180.0 { continue }
-
-            if let lastPt = pts.last {
-                if EngineMath.getDistance(lat1: lastPt.lat, lon1: lastPt.lon, lat2: p.lat, lon2: p.lng) < 2.0 {
-                    continue
-                }
+        for p in points where p.isValidCoordinate {
+            if let lastPt = pts.last,
+               EngineMath.getDistance(lat1: lastPt.lat, lon1: lastPt.lon, lat2: p.lat, lon2: p.lng) < 2.0 {
+                continue
             }
             let node = InternalNode(lat: p.lat, lon: p.lng)
             pts.append(node)
+            cleanRouteNodes.append(p)
             grid.insert(node)
         }
 
@@ -778,46 +711,46 @@ public final class RouteShareManager {
         }
 
         // 嘗試 1：常規嚴格避障計算
-        var resultPath = generateSmartPoints(pts: pts, allowViolation: false, grid: grid, onProgress: onProgress)
+        var resultPath = generateSmartPoints(pts: pts, allowViolation: false, grid: grid, shouldCancel: shouldCancel, onProgress: onProgress)
 
-        // 嘗試 2：若找不到路徑且允許重新排序，則重新排序後再算一次
-        if resultPath.isEmpty && attemptReorder {
+        // 嘗試 2：重新拓撲排序（傳入已過濾的 pts，絕不用原始未過濾輸入）
+        if resultPath.isEmpty && attemptReorder && shouldCancel?() != true {
             onProgress?(0.2, "重新規劃節點拓撲排序...")
-            let reorderedNodes = reorderPoints(points: points)
+            let reorderedNodes = reorderPoints(points: pts)
             var reorderedInternal: [InternalNode] = []
             let reorderedGrid = SpatialGrid()
             for p in reorderedNodes {
-                let node = InternalNode(lat: p.lat, lon: p.lng)
+                let node = InternalNode(lat: p.lat, lon: p.lon)
                 reorderedInternal.append(node)
                 reorderedGrid.insert(node)
             }
-            resultPath = generateSmartPoints(pts: reorderedInternal, allowViolation: false, grid: reorderedGrid, onProgress: onProgress)
+            resultPath = generateSmartPoints(pts: reorderedInternal, allowViolation: false, grid: reorderedGrid, shouldCancel: shouldCancel, onProgress: onProgress)
         }
 
-        // 嘗試 3：若仍無解，開啟最小穿透容許 (allowViolation = true)
-        if resultPath.isEmpty {
+        // 嘗試 3：最小穿透容許
+        if resultPath.isEmpty && shouldCancel?() != true {
             onProgress?(0.4, "計算進入最少禁區之平滑路線...")
-            resultPath = generateSmartPoints(pts: pts, allowViolation: true, grid: grid, onProgress: onProgress)
+            resultPath = generateSmartPoints(pts: pts, allowViolation: true, grid: grid, shouldCancel: shouldCancel, onProgress: onProgress)
         }
 
-        // 嘗試 4：若仍無解，重新排序後開啟最小穿透容許
-        if resultPath.isEmpty && attemptReorder {
-            let reorderedNodes = reorderPoints(points: points)
+        // 嘗試 4：重排序 + 最小穿透容許
+        if resultPath.isEmpty && attemptReorder && shouldCancel?() != true {
+            let reorderedNodes = reorderPoints(points: pts)
             var reorderedInternal: [InternalNode] = []
             let reorderedGrid = SpatialGrid()
             for p in reorderedNodes {
-                let node = InternalNode(lat: p.lat, lon: p.lng)
+                let node = InternalNode(lat: p.lat, lon: p.lon)
                 reorderedInternal.append(node)
                 reorderedGrid.insert(node)
             }
-            resultPath = generateSmartPoints(pts: reorderedInternal, allowViolation: true, grid: reorderedGrid, onProgress: onProgress)
+            resultPath = generateSmartPoints(pts: reorderedInternal, allowViolation: true, grid: reorderedGrid, shouldCancel: shouldCancel, onProgress: onProgress)
         }
 
         if resultPath.isEmpty {
-            resultPath = points
+            resultPath = cleanRouteNodes
         }
 
-        if densify && !resultPath.isEmpty {
+        if densify && !resultPath.isEmpty && shouldCancel?() != true {
             onProgress?(0.96, "正在套用隨機碎步插點...")
             resultPath = EngineMath.densifyRoute(points: resultPath, minStep: minStep, maxStep: maxStep)
         }
@@ -827,8 +760,7 @@ public final class RouteShareManager {
     }
 
     private static func escapeXml(_ str: String) -> String {
-        return str
-            .replacingOccurrences(of: "&", with: "&amp;")
+        str.replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
             .replacingOccurrences(of: "\"", with: "&quot;")

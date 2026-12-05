@@ -1,7 +1,6 @@
 import Foundation
 import Combine
 import CoreLocation
-import zlib
 
 public enum DatabaseSortMode: String, CaseIterable, Identifiable {
     case recentlyUsed = "最近使用"
@@ -14,7 +13,14 @@ public enum DatabaseSortMode: String, CaseIterable, Identifiable {
     public var id: String { rawValue }
 }
 
-public struct SavedLocation: Identifiable, Codable, Equatable {
+private protocol SortableDatabaseEntry {
+    var name: String { get }
+    var isPinned: Bool { get }
+    var createdAt: Date { get }
+    var lastUsedAt: Date? { get }
+}
+
+public struct SavedLocation: Identifiable, Codable, Equatable, SortableDatabaseEntry {
     public var id: UUID = UUID()
     public var name: String
     public var latitude: Double
@@ -51,8 +57,11 @@ public struct SavedLocation: Identifiable, Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "自訂座標"
-        self.latitude = try container.decodeIfPresent(Double.self, forKey: .latitude) ?? 25.033964
-        self.longitude = try container.decodeIfPresent(Double.self, forKey: .longitude) ?? 121.564468
+        let rawLat = try container.decodeIfPresent(Double.self, forKey: .latitude) ?? 25.033964
+        let rawLng = try container.decodeIfPresent(Double.self, forKey: .longitude) ?? 121.564468
+        let valid = EngineMath.validateAndNormalizeCoordinates(first: rawLat, second: rawLng)
+        self.latitude = valid?.lat ?? 25.033964
+        self.longitude = valid?.lng ?? 121.564468
         self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         self.tag = try container.decodeIfPresent(String.self, forKey: .tag) ?? ""
         self.note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
@@ -61,7 +70,7 @@ public struct SavedLocation: Identifiable, Codable, Equatable {
     }
 }
 
-public struct SavedRoute: Identifiable, Codable, Equatable {
+public struct SavedRoute: Identifiable, Codable, Equatable, SortableDatabaseEntry {
     public var id: UUID = UUID()
     public var name: String
     public var nodes: [RouteNode]
@@ -95,7 +104,8 @@ public struct SavedRoute: Identifiable, Codable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.id = try container.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
         self.name = try container.decodeIfPresent(String.self, forKey: .name) ?? "自訂路線"
-        self.nodes = try container.decodeIfPresent([RouteNode].self, forKey: .nodes) ?? []
+        let decodedNodes = (try? container.decodeIfPresent([RouteNode].self, forKey: .nodes)) ?? []
+        self.nodes = decodedNodes.filter { $0.isValidCoordinate }
         self.isPinned = try container.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
         self.tag = try container.decodeIfPresent(String.self, forKey: .tag) ?? ""
         self.note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
@@ -128,10 +138,14 @@ public struct LocationHistoryItem: Identifiable, Codable, Equatable {
     public var concentricMode: ConcentricMode = .multiRing
     public var timestamp: Date = Date()
 
-    public var formattedTime: String {
+    private static let displayDateFormatter: DateFormatter = {
         let df = DateFormatter()
         df.dateFormat = "MM/dd HH:mm:ss"
-        return df.string(from: timestamp)
+        return df
+    }()
+
+    public var formattedTime: String {
+        Self.displayDateFormatter.string(from: timestamp)
     }
 
     public static func == (lhs: LocationHistoryItem, rhs: LocationHistoryItem) -> Bool {
@@ -195,7 +209,6 @@ public struct DatabaseBackupPayload: Codable {
     public var savedLocations: [SavedLocation] = []
     public var savedRoutes: [SavedRoute] = []
     public var locationHistory: [LocationHistoryItem] = []
-    // Android 相容格式
     public var bookmarks: [String: String]? = nil
 
     public init(
@@ -218,40 +231,29 @@ public struct DatabaseBackupPayload: Codable {
 public final class SavedDatabaseStore: ObservableObject {
     public static let shared = SavedDatabaseStore()
 
-    @Published public var savedLocations: [SavedLocation] = [] {
-        didSet {
-            _cachedSortedLocations = nil
-        }
-    }
-    @Published public var savedRoutes: [SavedRoute] = [] {
-        didSet {
-            _cachedSortedRoutes = nil
-        }
-    }
+    @Published public var savedLocations: [SavedLocation] = []
+    @Published public var savedRoutes: [SavedRoute] = []
     @Published public var locationHistory: [LocationHistoryItem] = []
-    public var teleportHistory: [LocationHistoryItem] { locationHistory }
 
-    private let locationsKey = "com.autofarm.saved_locations"
-    private let routesKey = "com.autofarm.saved_routes"
-    private let historyKey = "com.autofarm.location_history_v2"
-    private let legacyHistoryKey = "com.autofarm.teleport_history"
+    private let legacyLocationsKey = "com.autofarm.saved_locations"
+    private let legacyRoutesKey = "com.autofarm.saved_routes"
+    private let legacyHistoryV2Key = "com.autofarm.location_history_v2"
+    private let legacyHistoryV1Key = "com.autofarm.teleport_history"
     private let hasEverInitializedKey = "com.autofarm.has_initialized_defaults_v2"
+    private let ioQueue = DispatchQueue(label: "com.autofarm.database.io", qos: .utility)
 
-    private var _cachedSortedLocations: [SavedLocation]? = nil
-    public var sortedLocations: [SavedLocation] {
-        if let cached = _cachedSortedLocations { return cached }
-        let sorted = filteredLocations(query: "", sortMode: .pinFirst)
-        _cachedSortedLocations = sorted
-        return sorted
-    }
+    private static let backupFileDateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        return df
+    }()
 
-    private var _cachedSortedRoutes: [SavedRoute]? = nil
-    public var sortedRoutes: [SavedRoute] {
-        if let cached = _cachedSortedRoutes { return cached }
-        let sorted = filteredRoutes(query: "", sortMode: .pinFirst)
-        _cachedSortedRoutes = sorted
-        return sorted
-    }
+    private static let gpxCommentRegex = try? NSRegularExpression(pattern: "<!--[\\s\\S]*?-->", options: [])
+    private static let rteRegex = try? NSRegularExpression(pattern: "<rte\\b[^>]*>([\\s\\S]*?)</rte>", options: .caseInsensitive)
+    private static let trkRegex = try? NSRegularExpression(pattern: "<trk\\b[^>]*>([\\s\\S]*?)</trk>", options: .caseInsensitive)
+    private static let nameRegex = try? NSRegularExpression(pattern: "<name\\b[^>]*>([\\s\\S]*?)</name>", options: .caseInsensitive)
+    private static let latRegex = try? NSRegularExpression(pattern: "\\blat=[\"']([^\"']+)[\"']", options: .caseInsensitive)
+    private static let lonRegex = try? NSRegularExpression(pattern: "\\b(?:lon|lng)=[\"']([^\"']+)[\"']", options: .caseInsensitive)
 
     public func filteredLocations(query: String = "", sortMode: DatabaseSortMode = .pinFirst) -> [SavedLocation] {
         var list = savedLocations
@@ -265,31 +267,7 @@ public final class SavedDatabaseStore: ObservableObject {
                 String(format: "%.5f", $0.longitude).contains(q)
             }
         }
-        return list.sorted { a, b in
-            switch sortMode {
-            case .recentlyUsed:
-                let aUsed = a.lastUsedAt != nil
-                let bUsed = b.lastUsedAt != nil
-                if aUsed != bUsed {
-                    return aUsed && !bUsed
-                }
-                if let aTime = a.lastUsedAt, let bTime = b.lastUsedAt {
-                    return aTime > bTime
-                }
-                return a.createdAt > b.createdAt
-            case .pinFirst:
-                if a.isPinned != b.isPinned { return a.isPinned && !b.isPinned }
-                return a.createdAt > b.createdAt
-            case .nameAsc:
-                return a.name.localizedStandardCompare(b.name) == .orderedAscending
-            case .nameDesc:
-                return a.name.localizedStandardCompare(b.name) == .orderedDescending
-            case .timeDesc:
-                return a.createdAt > b.createdAt
-            case .timeAsc:
-                return a.createdAt < b.createdAt
-            }
-        }
+        return sortEntries(list, mode: sortMode)
     }
 
     public func filteredRoutes(query: String = "", sortMode: DatabaseSortMode = .pinFirst) -> [SavedRoute] {
@@ -302,17 +280,17 @@ public final class SavedDatabaseStore: ObservableObject {
                 $0.note.lowercased().contains(q)
             }
         }
-        return list.sorted { a, b in
-            switch sortMode {
+        return sortEntries(list, mode: sortMode)
+    }
+
+    private func sortEntries<T: SortableDatabaseEntry>(_ items: [T], mode: DatabaseSortMode) -> [T] {
+        items.sorted { a, b in
+            switch mode {
             case .recentlyUsed:
                 let aUsed = a.lastUsedAt != nil
                 let bUsed = b.lastUsedAt != nil
-                if aUsed != bUsed {
-                    return aUsed && !bUsed
-                }
-                if let aTime = a.lastUsedAt, let bTime = b.lastUsedAt {
-                    return aTime > bTime
-                }
+                if aUsed != bUsed { return aUsed && !bUsed }
+                if let aTime = a.lastUsedAt, let bTime = b.lastUsedAt { return aTime > bTime }
                 return a.createdAt > b.createdAt
             case .pinFirst:
                 if a.isPinned != b.isPinned { return a.isPinned && !b.isPinned }
@@ -335,9 +313,10 @@ public final class SavedDatabaseStore: ObservableObject {
 
     // MARK: - 座標庫管理
     public func addLocation(name: String, latitude: Double, longitude: Double, tag: String = "", note: String = "") {
+        guard let coords = EngineMath.validateAndNormalizeCoordinates(first: latitude, second: longitude) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmed.isEmpty ? "未命名座標 \(savedLocations.count + 1)" : trimmed
-        let loc = SavedLocation(name: finalName, latitude: latitude, longitude: longitude, tag: tag, note: note)
+        let loc = SavedLocation(name: finalName, latitude: coords.lat, longitude: coords.lng, tag: tag, note: note)
         savedLocations.insert(loc, at: 0)
         saveLocations()
     }
@@ -348,85 +327,74 @@ public final class SavedDatabaseStore: ObservableObject {
     }
 
     public func togglePinLocation(id: UUID) {
-        if let idx = savedLocations.firstIndex(where: { $0.id == id }) {
-            savedLocations[idx].isPinned.toggle()
-            saveLocations()
-        }
+        updateLocation(id: id) { $0.isPinned.toggle() }
     }
 
     public func updateLocationTag(id: UUID, tag: String) {
-        if let idx = savedLocations.firstIndex(where: { $0.id == id }) {
-            savedLocations[idx].tag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-            saveLocations()
-        }
+        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateLocation(id: id) { $0.tag = clean }
     }
 
     public func updateLocationNote(id: UUID, note: String) {
-        if let idx = savedLocations.firstIndex(where: { $0.id == id }) {
-            savedLocations[idx].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            saveLocations()
-        }
+        let clean = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateLocation(id: id) { $0.note = clean }
     }
 
     public func renameLocation(id: UUID, newName: String) {
-        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let idx = savedLocations.firstIndex(where: { $0.id == id }) {
-            savedLocations[idx].name = trimmed
-            saveLocations()
-        }
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        updateLocation(id: id) { $0.name = clean }
+    }
+
+    public func useLocation(id: UUID) {
+        updateLocation(id: id) { $0.lastUsedAt = Date() }
+    }
+
+    private func updateLocation(id: UUID, _ mutate: (inout SavedLocation) -> Void) {
+        guard let idx = savedLocations.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&savedLocations[idx])
+        saveLocations()
     }
 
     // MARK: - 路徑庫管理
-    public func saveRoute(name: String, nodes: [RouteNode], tag: String = "", note: String = "") {
-        guard !nodes.isEmpty else { return }
+    public func saveRoute(name: String, nodes: [RouteNode], tag: String = "", note: String = "", skipPersist: Bool = false) {
+        let validNodes = nodes.filter { $0.isValidCoordinate }
+        guard !validNodes.isEmpty else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalName = trimmed.isEmpty ? "未命名路線 \(savedRoutes.count + 1)" : trimmed
-        let r = SavedRoute(name: finalName, nodes: nodes, tag: tag, note: note)
+        let r = SavedRoute(name: finalName, nodes: validNodes, tag: tag, note: note)
         savedRoutes.insert(r, at: 0)
-        saveRoutes()
+        if !skipPersist {
+            saveRoutes()
+        }
     }
 
     public func deleteRoute(id: UUID) {
+        if let target = savedRoutes.first(where: { $0.id == id }) {
+            RouteProgressStore.clearProgress(for: target.name, routeId: target.id)
+        }
         savedRoutes.removeAll { $0.id == id }
         saveRoutes()
     }
 
     public func togglePinRoute(id: UUID) {
-        if let idx = savedRoutes.firstIndex(where: { $0.id == id }) {
-            savedRoutes[idx].isPinned.toggle()
-            saveRoutes()
-        }
+        updateRouteField(id: id) { $0.isPinned.toggle() }
     }
 
     public func updateRouteTag(id: UUID, tag: String) {
-        if let idx = savedRoutes.firstIndex(where: { $0.id == id }) {
-            savedRoutes[idx].tag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-            saveRoutes()
-        }
+        let clean = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateRouteField(id: id) { $0.tag = clean }
     }
 
     public func updateRouteNote(id: UUID, note: String) {
-        if let idx = savedRoutes.firstIndex(where: { $0.id == id }) {
-            savedRoutes[idx].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            saveRoutes()
-        }
+        let clean = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        updateRouteField(id: id) { $0.note = clean }
     }
 
     public func renameRoute(id: UUID, newName: String) {
-        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        if let idx = savedRoutes.firstIndex(where: { $0.id == id }) {
-            savedRoutes[idx].name = trimmed
-            saveRoutes()
-        }
-    }
-
-    public func useLocation(id: UUID) {
-        if let idx = savedLocations.firstIndex(where: { $0.id == id }) {
-            savedLocations[idx].lastUsedAt = Date()
-            saveLocations()
-        }
+        let clean = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return }
+        updateRouteField(id: id) { $0.name = clean }
     }
 
     public func useRoute(name: String) {
@@ -437,35 +405,30 @@ public final class SavedDatabaseStore: ObservableObject {
     }
 
     public func updateRoute(id: UUID, name: String, nodes: [RouteNode], tag: String, note: String) {
-        if let idx = savedRoutes.firstIndex(where: { $0.id == id }) {
+        let validNodes = nodes.filter { $0.isValidCoordinate }
+        guard !validNodes.isEmpty else { return }
+        updateRouteField(id: id) { route in
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedName.isEmpty {
-                savedRoutes[idx].name = trimmedName
+                route.name = trimmedName
             }
-            savedRoutes[idx].nodes = nodes
-            savedRoutes[idx].tag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
-            savedRoutes[idx].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            saveRoutes()
+            route.nodes = validNodes
+            route.tag = tag.trimmingCharacters(in: .whitespacesAndNewlines)
+            route.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }
 
-    public func updateRouteNodes(id: UUID, nodes: [RouteNode]) {
-        if let idx = savedRoutes.firstIndex(where: { $0.id == id }) {
-            savedRoutes[idx].nodes = nodes
-            saveRoutes()
-        }
+    private func updateRouteField(id: UUID, _ mutate: (inout SavedRoute) -> Void) {
+        guard let idx = savedRoutes.firstIndex(where: { $0.id == id }) else { return }
+        mutate(&savedRoutes[idx])
+        saveRoutes()
     }
 
     // MARK: - 全方位定位與巡航歷史紀錄管理
     public func addTeleportHistory(lat: Double, lng: Double, label: String) {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let finalLabel = trimmed.isEmpty ? "單點瞬移" : trimmed
-        let item = LocationHistoryItem(
-            type: .teleport,
-            title: finalLabel,
-            latitude: lat,
-            longitude: lng
-        )
+        let item = LocationHistoryItem(type: .teleport, title: finalLabel, latitude: lat, longitude: lng)
         insertHistoryItem(item)
     }
 
@@ -537,11 +500,7 @@ public final class SavedDatabaseStore: ObservableObject {
         saveHistory()
     }
 
-    public func clearTeleportHistory() {
-        clearHistory()
-    }
-
-    /// 從貼上的多行文字中解析並匯入座標點
+    // MARK: - 文字 / GPX 匯入與匯出
     public func importRouteFromPastedText(name: String, text: String, tag: String = "") -> (success: Bool, count: Int) {
         let parsedNodes = parsePlainText(content: text)
         guard !parsedNodes.isEmpty else { return (false, 0) }
@@ -552,14 +511,11 @@ public final class SavedDatabaseStore: ObservableObject {
         return (true, parsedNodes.count)
     }
 
-    /// 從檔案 URL 匯入路線 (支援 GPX, CSV, TXT，支援單一 GPX 檔案包含多條路線自動拆分)
     public func importRouteFromFile(url: URL, tag: String = "") -> (success: Bool, name: String, count: Int, error: String?) {
         let isSecured = url.startAccessingSecurityScopedResource()
-        defer {
-            if isSecured { url.stopAccessingSecurityScopedResource() }
-        }
+        defer { if isSecured { url.stopAccessingSecurityScopedResource() } }
 
-        guard let content = try? String(contentsOf: url, encoding: .utf8) ?? String(contentsOf: url, encoding: .ascii) else {
+        guard let content = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .ascii)) else {
             return (false, "", 0, "無法讀取檔案內容")
         }
 
@@ -574,9 +530,10 @@ public final class SavedDatabaseStore: ObservableObject {
 
             var totalNodes = 0
             for r in parsedRoutes {
-                saveRoute(name: r.name, nodes: r.nodes, tag: tag)
+                saveRoute(name: r.name, nodes: r.nodes, tag: tag, skipPersist: true)
                 totalNodes += r.nodes.count
             }
+            saveRoutes()
 
             let displayName = parsedRoutes.count > 1 ? "\(fileName) (共 \(parsedRoutes.count) 條路線)" : (parsedRoutes.first?.name ?? fileName)
             return (true, displayName, totalNodes, nil)
@@ -590,7 +547,6 @@ public final class SavedDatabaseStore: ObservableObject {
         }
     }
 
-    /// 批次從多個檔案 URL 匯入路線 (支援多選 GPX, CSV, TXT，支援單檔內多路線自動拆分統計)
     public func importRoutesFromFiles(urls: [URL], tag: String = "") -> (successCount: Int, failedCount: Int, importedNames: [String]) {
         var successCount = 0
         var failedCount = 0
@@ -598,11 +554,9 @@ public final class SavedDatabaseStore: ObservableObject {
 
         for url in urls {
             let isSecured = url.startAccessingSecurityScopedResource()
-            defer {
-                if isSecured { url.stopAccessingSecurityScopedResource() }
-            }
+            defer { if isSecured { url.stopAccessingSecurityScopedResource() } }
 
-            guard let content = try? String(contentsOf: url, encoding: .utf8) ?? String(contentsOf: url, encoding: .ascii) else {
+            guard let content = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .ascii)) else {
                 failedCount += 1
                 continue
             }
@@ -614,7 +568,7 @@ public final class SavedDatabaseStore: ObservableObject {
                 let parsedRoutes = parseGPXMulti(content: content, fallbackName: fileName)
                 if !parsedRoutes.isEmpty {
                     for r in parsedRoutes {
-                        saveRoute(name: r.name, nodes: r.nodes, tag: tag)
+                        saveRoute(name: r.name, nodes: r.nodes, tag: tag, skipPersist: true)
                         successCount += 1
                         importedNames.append(r.name)
                     }
@@ -624,7 +578,7 @@ public final class SavedDatabaseStore: ObservableObject {
             } else {
                 let nodes = parsePlainText(content: content)
                 if !nodes.isEmpty {
-                    saveRoute(name: fileName, nodes: nodes, tag: tag)
+                    saveRoute(name: fileName, nodes: nodes, tag: tag, skipPersist: true)
                     successCount += 1
                     importedNames.append(fileName)
                 } else {
@@ -632,26 +586,15 @@ public final class SavedDatabaseStore: ObservableObject {
                 }
             }
         }
+        if successCount > 0 {
+            saveRoutes()
+        }
         return (successCount, failedCount, importedNames)
     }
 
-    // MARK: - 全庫備份與還原 (JSON)
-
-    /// 將單一路線匯出為標準 GPX 檔案 (包含 <trkpt> 經緯度)，供跨平台 (Android AutoFarm) 匯入分享
     public func exportRouteToGPX(route: SavedRoute) -> URL? {
-        var xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-        xml += "<gpx version=\"1.1\" creator=\"AutoFarm-iOS\" xmlns=\"http://www.topografix.com/GPX/1/1\">\n"
-        xml += "  <trk>\n"
-        xml += "    <name>\(route.name)</name>\n"
-        xml += "    <trkseg>\n"
-        for node in route.nodes {
-            xml += "      <trkpt lat=\"\(String(format: "%.7f", node.lat))\" lon=\"\(String(format: "%.7f", node.lng))\" />\n"
-        }
-        xml += "    </trkseg>\n"
-        xml += "  </trk>\n"
-        xml += "</gpx>\n"
-
-        let safeName = route.name.components(separatedBy: CharacterSet(charactersIn: "\\/:*?\"<>|")).joined(separator: "_")
+        let xml = RouteShareManager.generateGpx(points: route.nodes, format: .joystick, routeName: route.name)
+        let safeName = RouteShareManager.sanitizeFilename(route.name)
         let fileName = "\(safeName.isEmpty ? "route" : safeName).gpx"
         let tempUrl = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
 
@@ -659,22 +602,20 @@ public final class SavedDatabaseStore: ObservableObject {
             try xml.write(to: tempUrl, atomically: true, encoding: .utf8)
             return tempUrl
         } catch {
-            print("[SavedDatabaseStore] Export GPX error: \(error)")
             return nil
         }
     }
 
-    /// 匯出全庫完整備份檔 (JSON 格式，包含座標、路線與歷史紀錄)
     public func exportFullBackup() -> URL? {
         var bMap: [String: String] = [:]
-        for loc in self.savedLocations {
+        for loc in savedLocations {
             bMap[loc.name] = "\(loc.latitude),\(loc.longitude)"
         }
 
         let payload = DatabaseBackupPayload(
-            savedLocations: self.savedLocations,
-            savedRoutes: self.savedRoutes,
-            locationHistory: self.locationHistory,
+            savedLocations: savedLocations,
+            savedRoutes: savedRoutes,
+            locationHistory: locationHistory,
             bookmarks: bMap
         )
 
@@ -682,11 +623,8 @@ public final class SavedDatabaseStore: ObservableObject {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         guard let data = try? encoder.encode(payload) else { return nil }
 
-        let df = DateFormatter()
-        df.dateFormat = "yyyyMMdd_HHmmss"
-        let dateStr = df.string(from: Date())
-        let tempDir = FileManager.default.temporaryDirectory
-        let fileURL = tempDir.appendingPathComponent("AutoFarm_Backup_\(dateStr).json")
+        let dateStr = Self.backupFileDateFormatter.string(from: Date())
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent("AutoFarm_Backup_\(dateStr).json")
 
         do {
             try data.write(to: fileURL, options: .atomic)
@@ -696,12 +634,9 @@ public final class SavedDatabaseStore: ObservableObject {
         }
     }
 
-    /// 從備份檔還原全庫資料 (支援 iOS JSON 備份、Android ZIP 全庫備份，以及 GPX 檔案)
     public func restoreFullBackup(from url: URL, merge: Bool = true) -> (success: Bool, message: String) {
         let isSecured = url.startAccessingSecurityScopedResource()
-        defer {
-            if isSecured { url.stopAccessingSecurityScopedResource() }
-        }
+        defer { if isSecured { url.stopAccessingSecurityScopedResource() } }
 
         guard let data = try? Data(contentsOf: url) else {
             return (false, "無法讀取備份檔案")
@@ -712,18 +647,15 @@ public final class SavedDatabaseStore: ObservableObject {
         var resolvedHistory: [LocationHistoryItem] = []
 
         if data.count >= 4 && data[0] == 0x50 && data[1] == 0x4B {
-            // Android / 標準 ZIP 全庫備份解析
-            guard let entries = extractEntriesFromZip(data: data) else {
+            guard let entries = ZipArchive.extractEntries(from: data) else {
                 return (false, "ZIP 備份檔案格式無效或已損壞")
             }
 
             if let bmData = entries.first(where: { URL(fileURLWithPath: $0.key).lastPathComponent == "bookmarks_backup.json" })?.value,
                let bmMap = try? JSONSerialization.jsonObject(with: bmData) as? [String: Any] {
                 for (name, rawVal) in bmMap {
-                    let coordStr = "\(rawVal)"
-                    let parts = coordStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-                    if parts.count >= 2, let lat = Double(parts[0]), let lng = Double(parts[1]) {
-                        resolvedLocations.append(SavedLocation(name: name, latitude: lat, longitude: lng))
+                    if let coords = parseLatLngPairString("\(rawVal)") {
+                        resolvedLocations.append(SavedLocation(name: name, latitude: coords.lat, longitude: coords.lng))
                     }
                 }
             }
@@ -732,21 +664,22 @@ public final class SavedDatabaseStore: ObservableObject {
             let skippedNames: Set<String> = ["bookmarks_backup.json", "settings_backup.json", "pin_sort_backup.json", "global_vars_backup.json"]
             let sortedKeys = entries.keys.sorted()
 
-            for entryName in sortedKeys {
-                if entryName.hasPrefix("templates/") { continue }
+            for entryName in sortedKeys where !entryName.hasPrefix("templates/") {
                 let fileName = URL(fileURLWithPath: entryName).lastPathComponent
                 if skippedNames.contains(fileName) || fileName.hasPrefix("global_vars_") { continue }
                 guard fileName.lowercased().hasSuffix(".route.json"), let entryData = entries[entryName] else { continue }
 
                 let baseName = String(fileName.dropLast(".route.json".count))
-                if let nodes = try? JSONDecoder().decode([RouteNode].self, from: entryData), !nodes.isEmpty {
-                    resolvedRoutes.append(SavedRoute(name: baseName, nodes: nodes))
-                    importedRouteBaseNames.insert(baseName)
+                if let nodes = try? JSONDecoder().decode([RouteNode].self, from: entryData) {
+                    let validNodes = nodes.filter { $0.isValidCoordinate }
+                    if !validNodes.isEmpty {
+                        resolvedRoutes.append(SavedRoute(name: baseName, nodes: validNodes))
+                        importedRouteBaseNames.insert(baseName)
+                    }
                 }
             }
 
-            for entryName in sortedKeys {
-                if entryName.hasPrefix("templates/") { continue }
+            for entryName in sortedKeys where !entryName.hasPrefix("templates/") {
                 let fileName = URL(fileURLWithPath: entryName).lastPathComponent
                 guard fileName.lowercased().hasSuffix(".gpx"), let entryData = entries[entryName],
                       let gpxText = String(data: entryData, encoding: .utf8) ?? String(data: entryData, encoding: .ascii) else { continue }
@@ -767,17 +700,15 @@ public final class SavedDatabaseStore: ObservableObject {
             resolvedHistory = payload.locationHistory
             if resolvedLocations.isEmpty, let bms = payload.bookmarks {
                 for (name, coordStr) in bms {
-                    let parts = coordStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                    if parts.count >= 2, let lat = Double(parts[0]), let lng = Double(parts[1]) {
-                        resolvedLocations.append(SavedLocation(name: name, latitude: lat, longitude: lng))
+                    if let coords = parseLatLngPairString(coordStr) {
+                        resolvedLocations.append(SavedLocation(name: name, latitude: coords.lat, longitude: coords.lng))
                     }
                 }
             }
         } else if let androidBookmarks = try? JSONDecoder().decode([String: String].self, from: data) {
             for (name, coordStr) in androidBookmarks {
-                let parts = coordStr.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
-                if parts.count >= 2, let lat = Double(parts[0]), let lng = Double(parts[1]) {
-                    resolvedLocations.append(SavedLocation(name: name, latitude: lat, longitude: lng))
+                if let coords = parseLatLngPairString(coordStr) {
+                    resolvedLocations.append(SavedLocation(name: name, latitude: coords.lat, longitude: coords.lng))
                 }
             }
         } else if let locList = try? JSONDecoder().decode([SavedLocation].self, from: data) {
@@ -803,7 +734,7 @@ public final class SavedDatabaseStore: ObservableObject {
                     savedLocations.append(loc)
                 }
             }
-            for r in resolvedRoutes {
+            for r in resolvedRoutes where !r.nodes.isEmpty {
                 if !savedRoutes.contains(where: { $0.id == r.id || $0.name == r.name }) {
                     savedRoutes.append(r)
                 }
@@ -815,7 +746,7 @@ public final class SavedDatabaseStore: ObservableObject {
             }
         } else {
             self.savedLocations = resolvedLocations
-            self.savedRoutes = resolvedRoutes
+            self.savedRoutes = resolvedRoutes.filter { !$0.nodes.isEmpty }
             self.locationHistory = resolvedHistory
         }
 
@@ -826,133 +757,18 @@ public final class SavedDatabaseStore: ObservableObject {
         return (true, "成功匯入 \(resolvedLocations.count) 個座標、\(resolvedRoutes.count) 條路線！")
     }
 
-    private func extractEntriesFromZip(data: Data) -> [String: Data]? {
-        let count = data.count
-        guard count >= 22 else { return nil }
-
-        func readUInt16LE(_ offset: Int) -> UInt16 {
-            return UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
-        }
-        func readUInt32LE(_ offset: Int) -> UInt32 {
-            return UInt32(data[offset])
-                | (UInt32(data[offset + 1]) << 8)
-                | (UInt32(data[offset + 2]) << 16)
-                | (UInt32(data[offset + 3]) << 24)
-        }
-
-        let minOffset = max(0, count - 65557)
-        var eocdOffset: Int? = nil
-        var i = count - 22
-        while i >= minOffset {
-            if data[i] == 0x50 && data[i + 1] == 0x4B && data[i + 2] == 0x05 && data[i + 3] == 0x06 {
-                let commentLen = Int(readUInt16LE(i + 20))
-                if i + 22 + commentLen <= count {
-                    eocdOffset = i
-                    break
-                }
-            }
-            i -= 1
-        }
-        guard let eocd = eocdOffset else { return nil }
-
-        let totalEntries = Int(readUInt16LE(eocd + 10))
-        let cdSize = Int(readUInt32LE(eocd + 12))
-        let cdOffset = Int(readUInt32LE(eocd + 16))
-        guard cdOffset >= 0, cdSize >= 0, cdOffset + cdSize <= eocd else { return nil }
-
-        var entries: [String: Data] = [:]
-        var pos = cdOffset
-        var processed = 0
-        while pos + 46 <= cdOffset + cdSize && processed < totalEntries {
-            guard data[pos] == 0x50 && data[pos + 1] == 0x4B && data[pos + 2] == 0x01 && data[pos + 3] == 0x02 else {
-                break
-            }
-            let method = readUInt16LE(pos + 10)
-            let compSize = Int(readUInt32LE(pos + 20))
-            let uncompSize = Int(readUInt32LE(pos + 24))
-            let nameLen = Int(readUInt16LE(pos + 28))
-            let extraLen = Int(readUInt16LE(pos + 30))
-            let commentLen = Int(readUInt16LE(pos + 32))
-            let lfhOffset = Int(readUInt32LE(pos + 42))
-            let nextPos = pos + 46 + nameLen + extraLen + commentLen
-            guard nextPos <= cdOffset + cdSize else { break }
-
-            let nameData = data[(pos + 46)..<(pos + 46 + nameLen)]
-            let fileName = String(data: nameData, encoding: .utf8) ?? String(decoding: nameData, as: UTF8.self)
-            pos = nextPos
-            processed += 1
-
-            if fileName.hasSuffix("/") || compSize < 0 || uncompSize < 0 || compSize > 50_000_000 || uncompSize > 50_000_000 {
-                continue
-            }
-            guard lfhOffset >= 0, lfhOffset + 30 <= count,
-                  data[lfhOffset] == 0x50 && data[lfhOffset + 1] == 0x4B && data[lfhOffset + 2] == 0x03 && data[lfhOffset + 3] == 0x04 else {
-                continue
-            }
-            let lfhNameLen = Int(readUInt16LE(lfhOffset + 26))
-            let lfhExtraLen = Int(readUInt16LE(lfhOffset + 28))
-            let payloadStart = lfhOffset + 30 + lfhNameLen + lfhExtraLen
-            let payloadEnd = payloadStart + compSize
-            guard payloadStart >= 0, payloadEnd <= count else { continue }
-
-            let slice = data.subdata(in: payloadStart..<payloadEnd)
-            if method == 0 {
-                entries[fileName] = slice
-            } else if method == 8 {
-                if let inflated = inflateRawDeflate(slice, expectedSize: uncompSize) {
-                    entries[fileName] = inflated
-                }
-            }
-        }
-        return entries
-    }
-
-    private func inflateRawDeflate(_ compressed: Data, expectedSize: Int) -> Data? {
-        if compressed.isEmpty { return Data() }
-        return compressed.withUnsafeBytes { srcRaw -> Data? in
-            guard let srcBase = srcRaw.bindMemory(to: Bytef.self).baseAddress else { return nil }
-            var stream = z_stream()
-            stream.next_in = UnsafeMutablePointer<Bytef>(mutating: srcBase)
-            stream.avail_in = uInt(compressed.count)
-            let initRc = inflateInit2_(&stream, -MAX_WBITS, zlibVersion(), Int32(MemoryLayout<z_stream>.size))
-            guard initRc == Z_OK else { return nil }
-            defer { inflateEnd(&stream) }
-
-            var decompressed = Data()
-            decompressed.reserveCapacity(max(expectedSize, 4096))
-            let bufferCount = 65536
-            var buffer = [UInt8](repeating: 0, count: bufferCount)
-
-            while true {
-                let rc: Int32 = buffer.withUnsafeMutableBytes { dstRaw in
-                    guard let dstBase = dstRaw.bindMemory(to: Bytef.self).baseAddress else { return Z_MEM_ERROR }
-                    stream.next_out = dstBase
-                    stream.avail_out = uInt(bufferCount)
-                    return inflate(&stream, Z_NO_FLUSH)
-                }
-                let produced = bufferCount - Int(stream.avail_out)
-                if produced > 0 {
-                    decompressed.append(buffer, count: produced)
-                }
-                if rc == Z_STREAM_END {
-                    return decompressed
-                }
-                if rc != Z_OK {
-                    return nil
-                }
-            }
-        }
+    private func parseLatLngPairString(_ raw: String) -> (lat: Double, lng: Double)? {
+        let parts = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard parts.count >= 2, let v1 = Double(parts[0]), let v2 = Double(parts[1]) else { return nil }
+        return EngineMath.validateAndNormalizeCoordinates(first: v1, second: v2)
     }
 
     // MARK: - 內部解析工具
     private func parsePlainText(content: String) -> [RouteNode] {
         var results: [RouteNode] = []
-        let lines = content.components(separatedBy: .newlines)
-
-        for rawLine in lines {
+        for rawLine in content.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty || line.hasPrefix("#") || line.hasPrefix("//") { continue }
-
             if let (lat, lng) = extractLatLng(from: line) {
                 results.append(RouteNode(lat: lat, lng: lng, label: "點位 \(results.count + 1)"))
             }
@@ -966,17 +782,10 @@ public final class SavedDatabaseStore: ObservableObject {
             .replacingOccurrences(of: " ", with: ",")
 
         let parts = clean.split(separator: ",").filter { !$0.isEmpty }
-        if parts.count >= 2,
-           let lat = Double(parts[0]),
-           let lng = Double(parts[1]) {
-            if lat >= -90.0 && lat <= 90.0 && lng >= -180.0 && lng <= 180.0 {
-                return (lat, lng)
-            } else if lat >= -180.0 && lat <= 180.0 && lng >= -90.0 && lng <= 90.0 {
-                // 自動校正顛倒經緯度
-                return (lng, lat)
-            }
+        if parts.count >= 2, let lat = Double(parts[0]), let lng = Double(parts[1]) {
+            return EngineMath.validateAndNormalizeCoordinates(first: lat, second: lng)
         }
-        return nil
+        return EngineMath.extractFirstCoordinatePair(from: line)
     }
 
     public struct ParsedGPXRoute {
@@ -990,14 +799,20 @@ public final class SavedDatabaseStore: ObservableObject {
     }
 
     public func parseGPXMulti(content: String, fallbackName: String) -> [ParsedGPXRoute] {
+        let sanitized: String
+        if let commentRegex = Self.gpxCommentRegex {
+            let ns = content as NSString
+            sanitized = commentRegex.stringByReplacingMatches(in: content, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        } else {
+            sanitized = content
+        }
+
         var routes: [ParsedGPXRoute] = []
 
-        // 1. 優先辨識所有 <rte>...</rte> 區塊 (如印81~100收果等多路線 GPX)
-        let rteRegex = try? NSRegularExpression(pattern: "<rte\\b[^>]*>([\\s\\S]*?)</rte>", options: .caseInsensitive)
-        if let matches = rteRegex?.matches(in: content, range: NSRange(content.startIndex..., in: content)), !matches.isEmpty {
+        if let matches = Self.rteRegex?.matches(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized)), !matches.isEmpty {
             for match in matches {
-                guard let range = Range(match.range(at: 1), in: content) else { continue }
-                let block = String(content[range])
+                guard let range = Range(match.range(at: 1), in: sanitized) else { continue }
+                let block = String(sanitized[range])
                 let name = extractName(from: block) ?? "路線 \(routes.count + 1)"
                 let nodes = extractNodesFromGPXBlock(block: block, tagNames: ["rtept", "trkpt", "wpt"])
                 if !nodes.isEmpty {
@@ -1006,13 +821,11 @@ public final class SavedDatabaseStore: ObservableObject {
             }
         }
 
-        // 2. 若無 <rte>，辨識所有 <trk>...</trk> 區塊
         if routes.isEmpty {
-            let trkRegex = try? NSRegularExpression(pattern: "<trk\\b[^>]*>([\\s\\S]*?)</trk>", options: .caseInsensitive)
-            if let matches = trkRegex?.matches(in: content, range: NSRange(content.startIndex..., in: content)), !matches.isEmpty {
+            if let matches = Self.trkRegex?.matches(in: sanitized, range: NSRange(sanitized.startIndex..., in: sanitized)), !matches.isEmpty {
                 for match in matches {
-                    guard let range = Range(match.range(at: 1), in: content) else { continue }
-                    let block = String(content[range])
+                    guard let range = Range(match.range(at: 1), in: sanitized) else { continue }
+                    let block = String(sanitized[range])
                     let name = extractName(from: block) ?? "軌跡 \(routes.count + 1)"
                     let nodes = extractNodesFromGPXBlock(block: block, tagNames: ["trkpt", "rtept", "wpt"])
                     if !nodes.isEmpty {
@@ -1022,16 +835,14 @@ public final class SavedDatabaseStore: ObservableObject {
             }
         }
 
-        // 3. 若無獨立區塊，抓取全檔所有點位作為單一獨立路線 (相容扁平 wpt / trkpt / rtept 標籤)
         if routes.isEmpty {
-            let nodes = extractNodesFromGPXBlock(block: content, tagNames: ["rtept", "trkpt", "wpt"])
+            let nodes = extractNodesFromGPXBlock(block: sanitized, tagNames: ["rtept", "trkpt", "wpt"])
             if !nodes.isEmpty {
-                let name = extractName(from: content) ?? fallbackName
+                let name = extractName(from: sanitized) ?? fallbackName
                 routes.append(ParsedGPXRoute(name: name, nodes: nodes))
             }
         }
 
-        // 使用者要求：路線名稱直接等於檔案名稱，不要依據 GPX 內部標籤亂縮減
         if routes.count == 1 {
             routes[0].name = fallbackName
         }
@@ -1040,7 +851,7 @@ public final class SavedDatabaseStore: ObservableObject {
     }
 
     private func extractName(from block: String) -> String? {
-        guard let nameRegex = try? NSRegularExpression(pattern: "<name\\b[^>]*>([\\s\\S]*?)</name>", options: .caseInsensitive),
+        guard let nameRegex = Self.nameRegex,
               let match = nameRegex.firstMatch(in: block, range: NSRange(block.startIndex..., in: block)),
               let range = Range(match.range(at: 1), in: block) else { return nil }
         let raw = String(block[range]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1052,89 +863,88 @@ public final class SavedDatabaseStore: ObservableObject {
         let pattern = "<(?:" + tagNames.joined(separator: "|") + ")\\b([^>]*)>"
         guard let tagRegex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { return [] }
 
-        let latRegex = try? NSRegularExpression(pattern: "\\blat=[\"']([^\"']+)[\"']", options: .caseInsensitive)
-        let lonRegex = try? NSRegularExpression(pattern: "\\b(?:lon|lng)=[\"']([^\"']+)[\"']", options: .caseInsensitive)
-
         let matches = tagRegex.matches(in: block, range: NSRange(block.startIndex..., in: block))
         for match in matches {
             guard let attrRange = Range(match.range(at: 1), in: block) else { continue }
             let attrs = String(block[attrRange])
-            guard let latMatch = latRegex?.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)),
-                  let lonMatch = lonRegex?.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)),
+            guard let latMatch = Self.latRegex?.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)),
+                  let lonMatch = Self.lonRegex?.firstMatch(in: attrs, range: NSRange(attrs.startIndex..., in: attrs)),
                   let rLat = Range(latMatch.range(at: 1), in: attrs),
                   let rLon = Range(lonMatch.range(at: 1), in: attrs),
                   let lat = Double(attrs[rLat]),
-                  let lon = Double(attrs[rLon]) else {
+                  let lon = Double(attrs[rLon]),
+                  let valid = EngineMath.validateAndNormalizeCoordinates(first: lat, second: lon) else {
                 continue
             }
 
-            nodes.append(RouteNode(lat: lat, lng: lon, label: "點位 \(nodes.count + 1)"))
+            nodes.append(RouteNode(lat: valid.lat, lng: valid.lng, label: "點位 \(nodes.count + 1)"))
         }
         return nodes
     }
 
-    private func parseGPX(content: String) -> [RouteNode] {
-        let multi = parseGPXMulti(content: content, fallbackName: "匯入路線")
-        return multi.flatMap { $0.nodes }
-    }
-
-    // MARK: - 本地持久化 (支援容錯載入與雙重檔案備份)
+    // MARK: - 本地持久化 (檔案主儲存＋非同步背景寫入＋安全遷移舊 UserDefaults)
     private func saveLocations() {
-        if let data = try? JSONEncoder().encode(savedLocations) {
-            UserDefaults.standard.set(data, forKey: locationsKey)
-            backupToFile(data: data, fileName: "locations_backup.json")
-        }
+        persistSnapshot(savedLocations, fileName: "locations_backup.json", removeLegacyKey: legacyLocationsKey)
     }
 
     private func saveRoutes() {
-        if let data = try? JSONEncoder().encode(savedRoutes) {
-            UserDefaults.standard.set(data, forKey: routesKey)
-            backupToFile(data: data, fileName: "routes_backup.json")
-        }
+        persistSnapshot(savedRoutes, fileName: "routes_backup.json", removeLegacyKey: legacyRoutesKey)
     }
 
     private func saveHistory() {
-        if let data = try? JSONEncoder().encode(locationHistory) {
-            UserDefaults.standard.set(data, forKey: historyKey)
-            backupToFile(data: data, fileName: "history_backup.json")
+        persistSnapshot(locationHistory, fileName: "history_backup.json", removeLegacyKey: legacyHistoryV2Key)
+    }
+
+    private func persistSnapshot<T: Encodable>(_ value: T, fileName: String, removeLegacyKey: String) {
+        let backupURL = getBackupDirectory()?.appendingPathComponent(fileName)
+        ioQueue.async {
+            if let data = try? JSONEncoder().encode(value), let backupURL {
+                try? data.write(to: backupURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                UserDefaults.standard.removeObject(forKey: removeLegacyKey)
+            }
         }
     }
 
     private func loadData() {
-        // 1. 載入座標 (優先嘗試 UserDefaults，失敗嘗試檔案備份)
-        if let data = UserDefaults.standard.data(forKey: locationsKey) ?? readBackupFile(fileName: "locations_backup.json"),
-           let list = try? JSONDecoder().decode([SavedLocation].self, from: data) {
-            self.savedLocations = list
-        }
+        self.savedLocations = loadAndMigrate([SavedLocation].self, fileName: "locations_backup.json", legacyKey: legacyLocationsKey) ?? []
+        self.savedRoutes = loadAndMigrate([SavedRoute].self, fileName: "routes_backup.json", legacyKey: legacyRoutesKey) ?? []
 
-        // 2. 載入路線
-        if let data = UserDefaults.standard.data(forKey: routesKey) ?? readBackupFile(fileName: "routes_backup.json"),
-           let list = try? JSONDecoder().decode([SavedRoute].self, from: data) {
-            self.savedRoutes = list
-        }
-
-        // 3. 載入歷史紀錄 (支援升級相容)
-        if let data = UserDefaults.standard.data(forKey: historyKey) ?? readBackupFile(fileName: "history_backup.json"),
-           let list = try? JSONDecoder().decode([LocationHistoryItem].self, from: data) {
-            self.locationHistory = list
-        } else if let legacyData = UserDefaults.standard.data(forKey: legacyHistoryKey),
+        if let hist = loadAndMigrate([LocationHistoryItem].self, fileName: "history_backup.json", legacyKey: legacyHistoryV2Key) {
+            self.locationHistory = hist
+        } else if let legacyData = UserDefaults.standard.data(forKey: legacyHistoryV1Key),
                   let legacyList = try? JSONDecoder().decode([SavedLocation].self, from: legacyData) {
             self.locationHistory = legacyList.map {
                 LocationHistoryItem(type: .teleport, title: $0.name, latitude: $0.latitude, longitude: $0.longitude, timestamp: $0.createdAt)
             }
+            saveHistory()
+            UserDefaults.standard.removeObject(forKey: legacyHistoryV1Key)
         }
 
-        // 4. 首次安裝保護邏輯：僅當設備「從未初始化過」才填入範例，升級絕不覆蓋
         let hasInitialized = UserDefaults.standard.bool(forKey: hasEverInitializedKey)
         if !hasInitialized {
-            if savedLocations.isEmpty {
-                initDefaultLocations()
-            }
-            if savedRoutes.isEmpty {
-                initDefaultRoutes()
-            }
+            if savedLocations.isEmpty { initDefaultLocations() }
+            if savedRoutes.isEmpty { initDefaultRoutes() }
             UserDefaults.standard.set(true, forKey: hasEverInitializedKey)
         }
+    }
+
+    private func loadAndMigrate<T: Decodable>(_ type: T.Type, fileName: String, legacyKey: String) -> T? {
+        if let data = readBackupFile(fileName: fileName),
+           let decoded = try? JSONDecoder().decode(type, from: data) {
+            if UserDefaults.standard.object(forKey: legacyKey) != nil {
+                UserDefaults.standard.removeObject(forKey: legacyKey)
+            }
+            return decoded
+        }
+        if let legacyData = UserDefaults.standard.data(forKey: legacyKey),
+           let decoded = try? JSONDecoder().decode(type, from: legacyData) {
+            if let dir = getBackupDirectory() {
+                try? legacyData.write(to: dir.appendingPathComponent(fileName), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            }
+            UserDefaults.standard.removeObject(forKey: legacyKey)
+            return decoded
+        }
+        return nil
     }
 
     private func initDefaultLocations() {
@@ -1159,7 +969,6 @@ public final class SavedDatabaseStore: ObservableObject {
         saveRoutes()
     }
 
-    // MARK: - 檔案安全備份
     private func getBackupDirectory() -> URL? {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return nil }
         let dir = appSupport.appendingPathComponent("DatabaseBackup", isDirectory: true)
@@ -1167,15 +976,8 @@ public final class SavedDatabaseStore: ObservableObject {
         return dir
     }
 
-    private func backupToFile(data: Data, fileName: String) {
-        guard let dir = getBackupDirectory() else { return }
-        let fileURL = dir.appendingPathComponent(fileName)
-        try? data.write(to: fileURL, options: .atomic)
-    }
-
     private func readBackupFile(fileName: String) -> Data? {
         guard let dir = getBackupDirectory() else { return nil }
-        let fileURL = dir.appendingPathComponent(fileName)
-        return try? Data(contentsOf: fileURL)
+        return try? Data(contentsOf: dir.appendingPathComponent(fileName))
     }
 }

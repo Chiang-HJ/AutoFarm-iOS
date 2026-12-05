@@ -13,9 +13,6 @@ public struct DatabaseSheet: View {
     // 批次檔案匯入
     @State private var isFileImporterPresented: Bool = false
     @State private var isPasteImportPresented: Bool = false
-    @State private var pasteRouteName: String = ""
-    @State private var pasteRouteTag: String = ""
-    @State private var pasteCoordinatesText: String = ""
 
     // 全庫備份與還原
     @State private var isRestoreImporterPresented: Bool = false
@@ -26,11 +23,6 @@ public struct DatabaseSheet: View {
 
     // 新增座標
     @State private var isAddLocationPresented: Bool = false
-    @State private var newLocName: String = ""
-    @State private var newLocTag: String = ""
-    @State private var newLocNote: String = ""
-    @State private var newLocLat: String = ""
-    @State private var newLocLng: String = ""
 
     // 標籤與備忘錄編輯
     @State private var isEditTagAndNotePresented: Bool = false
@@ -84,10 +76,10 @@ public struct DatabaseSheet: View {
                 }
             }
             .sheet(isPresented: $isPasteImportPresented) {
-                pasteImportSheet
+                PasteRouteImportSheet(isPresented: $isPasteImportPresented)
             }
             .sheet(isPresented: $isAddLocationPresented) {
-                addLocationSheet
+                AddSavedLocationSheet(isPresented: $isAddLocationPresented, showNoteField: true)
             }
             .sheet(isPresented: $isEditTagAndNotePresented) {
                 editTagAndNoteSheet
@@ -119,35 +111,15 @@ public struct DatabaseSheet: View {
         }
     }
 
-    private func stageRestoreFile(from sourceURL: URL) -> URL? {
-        let isSecured = sourceURL.startAccessingSecurityScopedResource()
-        defer {
-            if isSecured { sourceURL.stopAccessingSecurityScopedResource() }
-        }
-        let ext = sourceURL.pathExtension.isEmpty ? "dat" : sourceURL.pathExtension
-        let tempURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("autofarm_restore_\(UUID().uuidString).\(ext)")
-        do {
-            let data = try Data(contentsOf: sourceURL)
-            try data.write(to: tempURL, options: .atomic)
-            return tempURL
-        } catch {
-            return nil
-        }
-    }
-
     private func performPendingRestore(merge: Bool) {
         guard let url = pendingRestoreURL else { return }
-        defer { cleanupPendingRestore() }
+        defer { BackupFileStager.cleanup(&pendingRestoreURL) }
         let (ok, msg) = db.restoreFullBackup(from: url, merge: merge)
         session.showToast(msg, isError: !ok)
     }
 
     private func cleanupPendingRestore() {
-        if let url = pendingRestoreURL {
-            try? FileManager.default.removeItem(at: url)
-            pendingRestoreURL = nil
-        }
+        BackupFileStager.cleanup(&pendingRestoreURL)
     }
 
     // MARK: - 搜尋與排序欄
@@ -206,11 +178,6 @@ public struct DatabaseSheet: View {
         HStack(spacing: 12) {
             if selectedTab == 0 {
                 Button(action: {
-                    newLocName = ""
-                    newLocTag = ""
-                    newLocNote = ""
-                    newLocLat = "\(session.currentLat)"
-                    newLocLng = "\(session.currentLng)"
                     isAddLocationPresented = true
                 }) {
                     Image(systemName: "plus")
@@ -225,7 +192,7 @@ public struct DatabaseSheet: View {
                             backupShareUrl = url
                             isShareBackupPresented = true
                         } else {
-                            session.toastMessage = "匯出備份失敗"
+                            session.showToast("匯出備份失敗", isError: true)
                         }
                     }) {
                         Label("匯出全庫備份 (JSON)", systemImage: "square.and.arrow.up")
@@ -250,7 +217,7 @@ public struct DatabaseSheet: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                if let staged = stageRestoreFile(from: url) {
+                if let staged = BackupFileStager.stageRestoreFile(from: url) {
                     cleanupPendingRestore()
                     pendingRestoreURL = staged
                     isRestoreConfirmPresented = true
@@ -367,9 +334,6 @@ public struct DatabaseSheet: View {
                 }
 
                 Button(action: {
-                    pasteRouteName = ""
-                    pasteRouteTag = ""
-                    pasteCoordinatesText = ""
                     isPasteImportPresented = true
                 }) {
                     HStack(spacing: 4) {
@@ -477,7 +441,7 @@ public struct DatabaseSheet: View {
                                     backupShareUrl = url
                                     isShareBackupPresented = true
                                 } else {
-                                    session.toastMessage = "匯出 GPX 失敗"
+                                    session.showToast("匯出 GPX 失敗", isError: true)
                                 }
                             }) {
                                 Label("匯出此路線 (GPX)", systemImage: "square.and.arrow.up")
@@ -514,12 +478,13 @@ public struct DatabaseSheet: View {
                 let (successCount, failedCount, names) = db.importRoutesFromFiles(urls: urls)
                 if successCount > 0 {
                     let sample = names.prefix(3).joined(separator: ", ")
-                    session.toastMessage = "成功批次匯入 \(successCount) 條路線：[\(sample)\(names.count > 3 ? "..." : "")]"
+                    let failNote = failedCount > 0 ? "（\(failedCount) 筆略過）" : ""
+                    session.showToast("成功批次匯入 \(successCount) 條路線：[\(sample)\(names.count > 3 ? "..." : "")]\(failNote)")
                 } else {
-                    session.toastMessage = "匯入失敗，選取檔案中未包含有效座標"
+                    session.showToast("匯入失敗，選取檔案中未包含有效座標", isError: true)
                 }
             case .failure(let err):
-                session.toastMessage = "選取檔案失敗: \(err.localizedDescription)"
+                session.showToast("選取檔案失敗: \(err.localizedDescription)", isError: true)
             }
         }
     }
@@ -535,7 +500,7 @@ public struct DatabaseSheet: View {
                     Spacer()
                     Button(action: {
                         db.clearHistory()
-                        session.toastMessage = "已清空歷史紀錄"
+                        session.showToast("已清空歷史紀錄")
                     }) {
                         Text("清空紀錄")
                             .font(.caption)
@@ -559,9 +524,9 @@ public struct DatabaseSheet: View {
                             dismiss()
                         }) {
                             HStack(spacing: 10) {
-                                Image(systemName: iconForHistoryItem(item))
+                                Image(systemName: HistoryVisuals.icon(for: item))
                                     .font(.system(size: 16))
-                                    .foregroundColor(colorForHistoryItem(item))
+                                    .foregroundColor(HistoryVisuals.color(for: item))
                                     .frame(width: 22)
 
                                 VStack(alignment: .leading, spacing: 3) {
@@ -571,7 +536,7 @@ public struct DatabaseSheet: View {
                                             .foregroundColor(.white)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
-                                            .background(colorForHistoryItem(item))
+                                            .background(HistoryVisuals.color(for: item))
                                             .cornerRadius(4)
 
                                         Text(item.title)
@@ -609,10 +574,10 @@ public struct DatabaseSheet: View {
                                 Text(item.type == .teleport ? "瞬移" : "執行")
                                     .font(.caption)
                                     .fontWeight(.bold)
-                                    .foregroundColor(colorForHistoryItem(item))
+                                    .foregroundColor(HistoryVisuals.color(for: item))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background(colorForHistoryItem(item).opacity(0.12))
+                                    .background(HistoryVisuals.color(for: item).opacity(0.12))
                                     .cornerRadius(6)
                             }
                         }
@@ -623,29 +588,9 @@ public struct DatabaseSheet: View {
         }
     }
 
-    private func iconForHistoryItem(_ item: LocationHistoryItem) -> String {
-        switch item.type {
-        case .teleport: return "location.fill"
-        case .linearRoute: return "point.topleft.down.curvedto.point.bottomright.up"
-        case .flowerRoute: return "camera.macro"
-        case .fruitRoute: return "figure.walk"
-        case .concentricRoute: return "circle.circle"
-        }
-    }
-
-    private func colorForHistoryItem(_ item: LocationHistoryItem) -> Color {
-        switch item.type {
-        case .teleport: return .blue
-        case .linearRoute: return .purple
-        case .flowerRoute: return .orange
-        case .fruitRoute: return .green
-        case .concentricRoute: return .indigo
-        }
-    }
-
     // MARK: - 路線處理
     private func handleRouteSelected(_ route: SavedRoute) {
-        if RouteProgressStore.hasProgress(for: route.name) {
+        if RouteProgressStore.hasProgress(for: route.name, routeId: route.id) {
             self.routeForResumeChoice = route
             self.isResumeRouteChoicePresented = true
         } else {
@@ -660,7 +605,7 @@ public struct DatabaseSheet: View {
             message: Text("此路線有先前暫存之進度，請選擇執行方式："),
             buttons: [
                 .default(Text("接續上次進度")) {
-                    if let r = routeForResumeChoice, let progress = RouteProgressStore.getProgress(for: r.name) {
+                    if let r = routeForResumeChoice, let progress = RouteProgressStore.getProgress(for: r.name, routeId: r.id) {
                         session.resumeProgress(progress)
                         dismiss()
                     }
@@ -668,7 +613,7 @@ public struct DatabaseSheet: View {
                 },
                 .destructive(Text("從頭全新開始 (重置進度)")) {
                     if let r = routeForResumeChoice {
-                        RouteProgressStore.clearProgress(for: r.name)
+                        RouteProgressStore.clearProgress(for: r.name, routeId: r.id)
                         selectedRouteForConfig = r
                     }
                     routeForResumeChoice = nil
@@ -694,21 +639,24 @@ public struct DatabaseSheet: View {
                 name: route.name,
                 basePoints: route.nodes,
                 loops: loops,
-                mode: loopMode
+                mode: loopMode,
+                routeId: route.id
             )
         case 1:
             session.startFlowerRoute(
                 name: route.name,
                 basePoints: route.nodes,
                 loops: loops,
-                settings: flowerSettings
+                settings: flowerSettings,
+                routeId: route.id
             )
         case 2:
             session.startFruitRoute(
                 name: route.name,
                 basePoints: route.nodes,
                 loops: loops,
-                walkDistance: fruitWalkDist
+                walkDistance: fruitWalkDist,
+                routeId: route.id
             )
         default:
             break
@@ -764,86 +712,4 @@ public struct DatabaseSheet: View {
             .navigationBarItems(leading: Button("取消") { isEditTagAndNotePresented = false })
         }
     }
-
-    // MARK: - 貼上座標匯入 Sheet
-    private var pasteImportSheet: some View {
-        NavigationView {
-            Form {
-                Section(header: Text("路線基本資訊")) {
-                    TextField("輸入路線名稱 (例如：大安花區巡航)", text: $pasteRouteName)
-                    TextField("標籤分類 (選填，例如：大安區、刷花)", text: $pasteRouteTag)
-                }
-
-                Section(header: Text("貼上座標列表 (支援多行，格式：lat,lng)"), footer: Text("範例：\n25.033964, 121.564468\n25.034500, 121.565200\n支援以逗號、空格或分號分隔之經緯度座標。")) {
-                    TextEditor(text: $pasteCoordinatesText)
-                        .frame(minHeight: 180)
-                        .font(.system(size: 12, design: .monospaced))
-                }
-
-                Section {
-                    Button(action: {
-                        let (success, count) = db.importRouteFromPastedText(name: pasteRouteName, text: pasteCoordinatesText, tag: pasteRouteTag)
-                        if success {
-                            isPasteImportPresented = false
-                            session.toastMessage = "已匯入 \(count) 個航點！"
-                        } else {
-                            session.toastMessage = "未能解析出座標，請檢查格式"
-                        }
-                    }) {
-                        HStack {
-                            Spacer()
-                            Text("解析並匯入路徑庫")
-                                .font(.headline)
-                                .foregroundColor(.white)
-                            Spacer()
-                        }
-                    }
-                    .listRowBackground(Color.blue)
-                }
-            }
-            .navigationTitle("貼上座標匯入")
-            .navigationBarItems(leading: Button("取消") { isPasteImportPresented = false })
-        }
-    }
-
-    // MARK: - 手動新增座標 Sheet
-    private var addLocationSheet: some View {
-        NavigationView {
-            Form {
-                Section(header: Text("座標名稱與標籤")) {
-                    TextField("名稱 (例如：信義威秀大花苞)", text: $newLocName)
-                    TextField("標籤分類 (選填，例如：花苞、補給站)", text: $newLocTag)
-                    TextField("備忘錄筆記 (選填)", text: $newLocNote)
-                }
-                Section(header: Text("經緯度")) {
-                    TextField("緯度 (Latitude)", text: $newLocLat)
-                        .keyboardType(.numbersAndPunctuation)
-                    TextField("經度 (Longitude)", text: $newLocLng)
-                        .keyboardType(.numbersAndPunctuation)
-                }
-                Section {
-                    Button("儲存此座標") {
-                        if let lat = Double(newLocLat), let lng = Double(newLocLng) {
-                            db.addLocation(name: newLocName, latitude: lat, longitude: lng, tag: newLocTag, note: newLocNote)
-                            isAddLocationPresented = false
-                            session.toastMessage = "座標已儲存"
-                        }
-                    }
-                }
-            }
-            .navigationTitle("新增座標")
-            .navigationBarItems(leading: Button("取消") { isAddLocationPresented = false })
-        }
-    }
-}
-
-// MARK: - 原生分享控制器封裝
-public struct ActivityView: UIViewControllerRepresentable {
-    public let activityItems: [Any]
-
-    public func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: activityItems, applicationActivities: nil)
-    }
-
-    public func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }

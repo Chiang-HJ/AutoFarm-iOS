@@ -27,6 +27,16 @@ public struct StationQuickSlotSheet: View {
     public var body: some View {
         NavigationView {
             Form {
+                if !station.isStationLoggedIn {
+                    Section(header: Text("觀測站登入（卡位前須先登入）")) {
+                        StationInlineLoginForm {
+                            let name = station.stationDisplayName
+                            self.inputNickname = !name.isEmpty ? name : station.stationEmail
+                            station.fetchFlowerPoints()
+                        }
+                    }
+                }
+
                 Section(header: Text("花田資訊")) {
                     HStack {
                         Text("花田名稱")
@@ -242,10 +252,7 @@ public struct StationQuickSlotSheet: View {
                 self.isHiddenCountdown = prefCountdown.isHiddenCountdown
                 self.flowerSettings = MultiFlowerSettings.loadSaved()
 
-                let matches = station.findMatchingRoutes(for: point, purpose: .plant)
-                let pref = station.getPreferredRouteName(for: point.name, purpose: .plant)
-                let best = matches.first(where: { $0.route.name == pref }) ?? matches.first
-                self.selectedRouteName = best?.route.name ?? (pref ?? "")
+                self.selectedRouteName = station.resolveBestRoute(for: point, purpose: .plant)?.name ?? ""
             }
         }
     }
@@ -274,12 +281,33 @@ public struct StationQuickSlotSheet: View {
     }
 
     private func submitSlotting(startCruise: Bool) {
+        guard station.isStationLoggedIn else {
+            session.showToast("請先登入花田觀測站帳號", isError: true)
+            return
+        }
+        guard !point.isCounting else {
+            session.showToast("【\(point.name)】正在倒數冷卻中，無法卡位", isError: true)
+            return
+        }
+        if point.isOccupiedPreSlot && point.occupierUid != station.stationUid {
+            session.showToast("【\(point.name)】已被 \(point.planter.isEmpty ? "他人" : point.planter) 卡位", isError: true)
+            return
+        }
         guard !inputNickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             session.showToast("請輸入卡位暱稱", isError: true)
             return
         }
         guard let duration = StationCountdownPreference.resolveDurationHours(preset: selectedDurationHours, customText: customHoursText) else {
-            session.showToast("請輸入有效的自訂小時數 (須大於 0)", isError: true)
+            session.showToast("請輸入有效的自訂小時數 (須大於 0 且不超過 168)", isError: true)
+            return
+        }
+
+        let resolvedChosenRoute: SavedRoute? = selectedRouteName.isEmpty
+            ? nil
+            : SavedDatabaseStore.shared.savedRoutes.first(where: { $0.name == selectedRouteName })
+
+        if startCruise && resolvedChosenRoute == nil && point.coordinate == nil {
+            session.showToast("請先在推薦巡航路線中「更正」選擇一條路線", isError: true)
             return
         }
 
@@ -300,38 +328,28 @@ public struct StationQuickSlotSheet: View {
             planterNickname: nickname,
             durationHours: duration,
             isHidden: isHiddenCountdown,
-            remark: remark
+            remark: remark,
+            boundRouteName: resolvedChosenRoute?.name
         ) { success, msg in
             isSubmittingSlot = false
             if success {
-                session.showToast("已成功卡位【\(point.name)】！")
-
                 if startCruise {
-                    if !self.selectedRouteName.isEmpty,
-                       let chosenRoute = SavedDatabaseStore.shared.savedRoutes.first(where: { $0.name == self.selectedRouteName }) {
+                    if let chosenRoute = resolvedChosenRoute {
                         self.station.setPreferredRouteName(chosenRoute.name, for: point.name, purpose: .plant)
-                        // 固定以繞圈種花模式開跑 (executionMode = 1)
                         self.session.startFlowerRoute(
                             name: chosenRoute.name,
                             basePoints: chosenRoute.nodes,
                             loops: 0,
-                            settings: self.flowerSettings
+                            settings: self.flowerSettings,
+                            routeId: chosenRoute.id
                         )
-                        SavedDatabaseStore.shared.useRoute(name: chosenRoute.name)
-                        self.session.showToast("已卡位並啟動【\(chosenRoute.name)】繞圈種花巡航！")
                     } else if let coord = point.coordinate {
                         self.session.teleport(to: coord, label: point.name)
-                        SavedDatabaseStore.shared.addTeleportHistory(
-                            lat: coord.latitude,
-                            lng: coord.longitude,
-                            label: "觀測站【\(point.name)】"
-                        )
-                        self.session.showToast("已卡位並瞬移至【\(point.name)】花田中心")
                     }
-                    closeSheet()
                 } else {
-                    closeSheet()
+                    session.showToast("已成功卡位【\(point.name)】！")
                 }
+                closeSheet()
             } else {
                 session.showToast("卡位失敗：\(msg)", isError: true)
             }

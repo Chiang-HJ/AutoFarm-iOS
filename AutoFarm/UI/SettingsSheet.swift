@@ -6,6 +6,7 @@ public struct SettingsSheet: View {
     @ObservedObject var pairingStore = PairingStore.shared
     @ObservedObject var certManager = CertificateCountdownManager.shared
     @ObservedObject var station = FlowerStationManager.shared
+    @ObservedObject var clipboard = ClipboardDetector.shared
     @Environment(\.dismiss) var dismiss
 
     @State private var isTesting: Bool = false
@@ -13,13 +14,6 @@ public struct SettingsSheet: View {
     @State private var isSuccess: Bool = false
     @State private var isShowingFilePicker: Bool = false
     @State private var importStatusMessage: String? = nil
-
-    // 花田觀測站設定
-    @State private var stationEmailInput: String = ""
-    @State private var stationPassInput: String = ""
-    @State private var isStationLoggingIn: Bool = false
-    @State private var stationLoginMsg: String? = nil
-    @State private var isDeleteAccountAlertPresented: Bool = false
 
     private let dateFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -287,7 +281,7 @@ public struct SettingsSheet: View {
                         HStack {
                             Text("連動狀態")
                             Spacer()
-                            Text(" 已綁定連線")
+                            Text("已綁定連線")
                                 .font(.subheadline)
                                 .foregroundColor(.green)
                         }
@@ -321,47 +315,7 @@ public struct SettingsSheet: View {
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
 
-                            TextField("觀測站登入 Email", text: $stationEmailInput)
-                                .textFieldStyle(RoundedBorderTextFieldStyle())
-                                .autocapitalization(.none)
-                                .keyboardType(.emailAddress)
-
-                            SecureField("觀測站密碼", text: $stationPassInput)
-                                .textFieldStyle(RoundedBorderTextFieldStyle())
-
-                            if let msg = stationLoginMsg {
-                                Text(msg)
-                                    .font(.caption2)
-                                    .foregroundColor(.red)
-                            }
-
-                            Button(action: {
-                                guard !stationEmailInput.isEmpty, !stationPassInput.isEmpty else {
-                                    stationLoginMsg = "請輸入 Email 與密碼"
-                                    return
-                                }
-                                isStationLoggingIn = true
-                                stationLoginMsg = nil
-                                station.loginToStation(email: stationEmailInput, pass: stationPassInput) { success, res in
-                                    self.isStationLoggingIn = false
-                                    if !success {
-                                        self.stationLoginMsg = res
-                                    }
-                                }
-                            }) {
-                                HStack {
-                                    if isStationLoggingIn { ProgressView() }
-                                    Text(isStationLoggingIn ? "連線中..." : "登入並綁定花田觀測站")
-                                        .font(.subheadline)
-                                        .fontWeight(.semibold)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(Color.blue)
-                                .foregroundColor(.white)
-                                .cornerRadius(8)
-                            }
-                            .disabled(isStationLoggingIn)
+                            StationInlineLoginForm()
                         }
                         .padding(.vertical, 4)
                     }
@@ -373,6 +327,21 @@ public struct SettingsSheet: View {
                             Text("顯示螢幕虛擬方向盤/搖桿")
                                 .font(.system(size: 14, weight: .medium))
                             Text("關閉後隱藏主畫面上的方向盤及展開按鈕，釋放地圖視野")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    Toggle(
+                        isOn: Binding(
+                            get: { clipboard.isDetectionEnabled },
+                            set: { clipboard.setEnabled($0) }
+                        )
+                    ) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("切回前景時自動感測剪貼簿座標")
+                                .font(.system(size: 14, weight: .medium))
+                            Text("開啟後會在每次切換 App 返回前景時讀取剪貼簿（iOS 16+ 可能出現貼上授權提示）")
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                         }
@@ -400,30 +369,10 @@ public struct SettingsSheet: View {
                         }
                     }
                     .foregroundColor(.orange)
-
-                    HoldToConfirmButton(
-                        title: "長按以確認刪除此帳號",
-                        icon: "trash.fill",
-                        color: .red,
-                        duration: 1.0
-                    ) {
-                        dismiss()
-                        session.deleteAccount()
-                    }
-                    .padding(.vertical, 4)
                 }
             }
             .navigationTitle("連線設定")
             .navigationBarItems(trailing: Button("完成") { dismiss() })
-            .alert("確定要刪除此帳號嗎？", isPresented: $isDeleteAccountAlertPresented) {
-                Button("刪除帳號", role: .destructive) {
-                    dismiss()
-                    session.deleteAccount()
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("此動作將從本機清空此帳號的所有憑證與登入狀態。")
-            }
             .fileImporter(
                 isPresented: $isShowingFilePicker,
                 allowedContentTypes: PairingStore.supportedTypes,
@@ -460,31 +409,30 @@ public struct SettingsSheet: View {
 
         let lat = session.currentLat
         let lng = session.currentLng
-        let pPath = session.pairingFilePath.isEmpty ? PairingStore.shared.pairingPath : session.pairingFilePath
+        let pPath = session.pairingFilePath.isEmpty ? (PairingStore.availablePairings().first?.path ?? PairingStore.shared.pairingPath) : session.pairingFilePath
         let devIP = session.deviceIP
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = LocationEngine.set(
-                latitude: lat,
-                longitude: lng,
-                pairingPath: pPath,
-                deviceIP: devIP
-            )
-
+        LocationEngine.setAndVerify(
+            latitude: lat,
+            longitude: lng,
+            pairingPath: pPath,
+            deviceIP: devIP
+        ) { result in
             DispatchQueue.main.async {
                 self.isTesting = false
                 switch result {
-                case .success:
+                case .success(let outcome):
                     self.isSuccess = true
-                    self.testResultText = "通道握手成功！底層調試服務已就緒，可開回行動數據開始巡航。"
+                    if !outcome.resolvedDeviceIP.isEmpty && outcome.resolvedDeviceIP != session.deviceIP {
+                        session.deviceIP = outcome.resolvedDeviceIP
+                    }
+                    self.testResultText = "通道握手成功 (\(session.deviceIP))！底層調試服務已就緒，可開回行動數據開始巡航。"
                     session.hasTestedHandshake = true
                     session.isSimulatingLocation = true
                     session.ensureEngineRunning()
                 case .failure(let err):
                     self.isSuccess = false
-                    let detailed = LocationEngine.lastDetailedError
-                    let reason = detailed.isEmpty ? err.localizedDescription : detailed
-                    self.testResultText = "握手未成功: \(reason)"
+                    self.testResultText = "握手未成功: \(err.localizedDescription)"
                     session.hasTestedHandshake = false
                     session.isSimulatingLocation = false
                 }

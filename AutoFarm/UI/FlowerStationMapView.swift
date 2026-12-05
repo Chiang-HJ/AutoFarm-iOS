@@ -84,12 +84,10 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
                     context.coordinator.currentRoutePolyline = nil
                 }
 
-                // 繪製該花田之推薦路線折線
-                let matches = station.findMatchingRoutes(for: sel, purpose: .plant)
-                let pref = station.getPreferredRouteName(for: sel.name, purpose: .plant)
-                if let best = matches.first(where: { $0.route.name == pref }) ?? matches.first,
-                   best.route.nodes.count > 1 {
-                    let routeCoords = best.route.nodes.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lng) }
+                // 繪製該花田之推薦路線折線 (同時尊重路徑庫手動指定之偏好路線)
+                if let bestRoute = station.resolveBestRoute(for: sel, purpose: .plant),
+                   bestRoute.nodes.count > 1 {
+                    let routeCoords = bestRoute.nodes.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lng) }
                     let polyline = MKPolyline(coordinates: routeCoords, count: routeCoords.count)
                     mapView.addOverlay(polyline)
                     context.coordinator.currentRoutePolyline = polyline
@@ -120,20 +118,8 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
                 renderer.lineWidth = 3.6
                 renderer.lineDashPattern = [6, 4]
                 return renderer
-            } else if let poly = overlay as? StationPolygon {
-                let renderer = MKPolygonRenderer(polygon: poly)
-                let color: UIColor = poly.point.isCounting ? .systemRed : (poly.point.isOccupiedPreSlot ? .systemOrange : .systemGreen)
-                renderer.fillColor = color.withAlphaComponent(0.20)
-                renderer.strokeColor = color
-                renderer.lineWidth = 2.8
-                return renderer
-            } else if let circle = overlay as? StationCircle {
-                let renderer = MKCircleRenderer(circle: circle)
-                let color: UIColor = circle.point.isCounting ? .systemRed : (circle.point.isOccupiedPreSlot ? .systemOrange : .systemGreen)
-                renderer.fillColor = color.withAlphaComponent(0.20)
-                renderer.strokeColor = color
-                renderer.lineWidth = 2.8
-                return renderer
+            } else if let stationRenderer = StationMapHelper.renderer(for: overlay) {
+                return stationRenderer
             }
             return MKOverlayRenderer(overlay: overlay)
         }
@@ -150,7 +136,7 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
             }
 
             let pt = stationAnno.point
-            view?.markerTintColor = pt.isCounting ? .systemRed : (pt.isOccupiedPreSlot ? .systemOrange : .systemGreen)
+            view?.markerTintColor = StationMapHelper.markerColor(for: pt)
             view?.glyphText = pt.displayBadgeNumber
             view?.titleVisibility = .visible
             return view
@@ -175,80 +161,11 @@ public struct FlowerStationMapContainer: UIViewRepresentable {
         @objc public func handleMapTap(_ gesture: UITapGestureRecognizer) {
             guard let mapView = gesture.view as? MKMapView else { return }
             let tapLocation = gesture.location(in: mapView)
-            for anno in mapView.annotations {
-                let annoPt = mapView.convert(anno.coordinate, toPointTo: mapView)
-                if hypot(tapLocation.x - annoPt.x, tapLocation.y - annoPt.y) <= 22.0 {
-                    return
-                }
-            }
-            let tapCoord = mapView.convert(tapLocation, toCoordinateFrom: mapView)
-            let tapMapPoint = MKMapPoint(tapCoord)
-
-            for overlay in mapView.overlays.reversed() {
-                if let poly = overlay as? StationPolygon {
-                    if poly.boundingMapRect.contains(tapMapPoint) && pointInPolygon(point: tapCoord, polygon: poly.polygonCoordinates) {
-                        parent.selectedPoint = poly.point
-                        parent.onSelectPoint?(poly.point)
-                        return
-                    }
-                } else if let circle = overlay as? StationCircle {
-                    let centerPoint = MKMapPoint(circle.coordinate)
-                    let distance = centerPoint.distance(to: tapMapPoint)
-                    if distance <= circle.radius {
-                        parent.selectedPoint = circle.point
-                        parent.onSelectPoint?(circle.point)
-                        return
-                    }
-                }
+            if let point = StationMapHelper.hitTestStationPoint(in: mapView, at: tapLocation) {
+                parent.selectedPoint = point
+                parent.onSelectPoint?(point)
             }
         }
-
-        private func pointInPolygon(point: CLLocationCoordinate2D, polygon: [CLLocationCoordinate2D]) -> Bool {
-            guard polygon.count >= 3 else { return false }
-            var isInside = false
-            var j = polygon.count - 1
-            for i in 0..<polygon.count {
-                if (polygon[i].longitude < point.longitude && polygon[j].longitude >= point.longitude ||
-                    polygon[j].longitude < point.longitude && polygon[i].longitude >= point.longitude) {
-                    if (polygon[i].latitude + (point.longitude - polygon[i].longitude) / (polygon[j].longitude - polygon[i].longitude) * (polygon[j].latitude - polygon[i].latitude) < point.latitude) {
-                        isInside.toggle()
-                    }
-                }
-                j = i
-            }
-            return isInside
-        }
-    }
-}
-
-// MARK: - 自定義地圖元素
-public class StationPolygon: MKPolygon {
-    public var point: FlowerStationPoint!
-    public var polygonCoordinates: [CLLocationCoordinate2D] = []
-
-    public convenience init(coordinates coords: UnsafePointer<CLLocationCoordinate2D>, count: Int, point: FlowerStationPoint, polygonCoordinates: [CLLocationCoordinate2D] = []) {
-        self.init(coordinates: coords, count: count)
-        self.point = point
-        self.polygonCoordinates = polygonCoordinates
-    }
-}
-
-public class StationCircle: MKCircle {
-    public var point: FlowerStationPoint!
-    public convenience init(center: CLLocationCoordinate2D, radius: CLLocationDistance, point: FlowerStationPoint) {
-        self.init(center: center, radius: radius)
-        self.point = point
-    }
-}
-
-public class StationBadgeAnnotation: NSObject, MKAnnotation {
-    public let point: FlowerStationPoint
-    public let coordinate: CLLocationCoordinate2D
-    public var title: String? { point.name }
-
-    public init(point: FlowerStationPoint, coordinate: CLLocationCoordinate2D) {
-        self.point = point
-        self.coordinate = coordinate
     }
 }
 
@@ -288,10 +205,7 @@ public struct FlowerStationMapView: View {
                 // 3. 嵌入式地圖
                 if isMapExpanded {
                     FlowerStationMapContainer(selectedPoint: $selectedPoint) { point in
-                        if !point.isCounting {
-                            self.slottingPoint = point
-                            self.isSlottingSheetPresented = true
-                        }
+                        handleStationSelection(point)
                     }
                     .frame(height: 240)
                     .transition(.opacity)
@@ -454,15 +368,24 @@ public struct FlowerStationMapView: View {
                     .contentShape(Rectangle())
                     .onTapGesture {
                         self.selectedPoint = point
-                        // 冷卻中的花田不需要可以點開來卡位
-                        if !point.isCounting {
-                            self.slottingPoint = point
-                            self.isSlottingSheetPresented = true
-                        }
+                        handleStationSelection(point)
                     }
             }
         }
         .listStyle(PlainListStyle())
+    }
+
+    private func handleStationSelection(_ point: FlowerStationPoint) {
+        if point.isCounting {
+            session.showToast("【\(point.name)】冷卻倒數中（剩餘 \(point.remainingFormatted)）")
+            return
+        }
+        if point.isOccupiedPreSlot && point.occupierUid != station.stationUid {
+            session.showToast("【\(point.name)】目前已有花友（\(point.planter.isEmpty ? "他人" : point.planter)）卡位中", isError: true)
+            return
+        }
+        self.slottingPoint = point
+        self.isSlottingSheetPresented = true
     }
 
     // MARK: - 單一花田卡片列

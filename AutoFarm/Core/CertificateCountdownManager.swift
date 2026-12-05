@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import UIKit
 
 public final class CertificateCountdownManager: ObservableObject {
     public static let shared = CertificateCountdownManager()
@@ -10,24 +11,36 @@ public final class CertificateCountdownManager: ObservableObject {
     @Published public var displayString: String = "計算中..."
     @Published public var statusColor: Color = .green
     @Published public var isNearExpiration: Bool = false
+    @Published public var hasEmbeddedProvisionProfile: Bool = false
 
     private var timer: Timer?
 
     private init() {
         refresh()
-        // 每 15 分鐘重新計算一次倒數
+        // 每 15 分鐘定時刷新，並在回到前景時即時重算
         timer = Timer.scheduledTimer(withTimeInterval: 900, repeats: true) { [weak self] _ in
             self?.refresh()
         }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWillEnterForeground),
+            name: UIApplication.willEnterForegroundNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleWillEnterForeground() {
+        refresh()
     }
 
     public func refresh() {
-        let expDate = detectExpirationDate()
+        let detected = detectExpirationDate()
+        let expDate = detected.date
+        self.hasEmbeddedProvisionProfile = detected.hasProfile
         self.expirationDate = expDate
 
         let now = Date()
         let diffSec = max(0, Int(expDate.timeIntervalSince(now)))
-
         let days = diffSec / 86400
         let hours = (diffSec % 86400) / 3600
 
@@ -55,32 +68,25 @@ public final class CertificateCountdownManager: ObservableObject {
         }
     }
 
-    private func detectExpirationDate() -> Date {
-        // 1. 嘗試解析 embedded.mobileprovision 中的 ExpirationDate
+    private func detectExpirationDate() -> (date: Date, hasProfile: Bool) {
+        // 1. 解析 embedded.mobileprovision 內嵌之標準 XML Plist ExpirationDate
         if let provPath = Bundle.main.path(forResource: "embedded", ofType: "mobileprovision"),
            let data = try? Data(contentsOf: URL(fileURLWithPath: provPath)),
-           let content = String(data: data, encoding: .isoLatin1) {
-            
-            if let startRange = content.range(of: "<key>ExpirationDate</key>"),
-               let dateStart = content.range(of: "<date>", range: startRange.upperBound..<content.endIndex),
-               let dateEnd = content.range(of: "</date>", range: dateStart.upperBound..<content.endIndex) {
-                
-                let dateStr = String(content[dateStart.upperBound..<dateEnd.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                
-                let isoFormatter = ISO8601DateFormatter()
-                if let d = isoFormatter.date(from: dateStr) {
-                    return d
-                }
+           let plistStartRange = data.range(of: Data("<?xml".utf8)),
+           let plistEndRange = data.range(of: Data("</plist>".utf8), options: [], in: plistStartRange.lowerBound..<data.count) {
+            let plistData = data.subdata(in: plistStartRange.lowerBound..<plistEndRange.upperBound)
+            if let plist = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+               let expDate = plist["ExpirationDate"] as? Date {
+                return (expDate, true)
             }
         }
 
-        // 2. 備用方案：以 App Bundle 建立/安裝時間 + 7 天作為免費開發者憑證基準
+        // 2. 備用方案：以 App Bundle 建立時間 + 7 天推估免費自簽基準
         if let attrs = try? FileManager.default.attributesOfItem(atPath: Bundle.main.bundlePath),
            let createDate = attrs[.creationDate] as? Date {
-            return createDate.addingTimeInterval(7 * 86400)
+            return (createDate.addingTimeInterval(7 * 86400), false)
         }
 
-        // 預設 7 天
-        return Date().addingTimeInterval(7 * 86400)
+        return (Date().addingTimeInterval(7 * 86400), false)
     }
 }

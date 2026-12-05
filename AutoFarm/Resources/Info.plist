@@ -56,7 +56,6 @@
 	<array>
 		<string>audio</string>
 		<string>location</string>
-		<string>processing</string>
 	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
@@ -115,7 +114,7 @@
 			<key>UTTypeDescription</key>
 			<string>Remote Pairing File</string>
 			<key>UTTypeIdentifier</key>
-			<string>com.chrismack.locus.rppairing</string>
+			<string>com.autofarm.rppairing</string>
 			<key>UTTypeTagSpecification</key>
 			<dict>
 				<key>public.filename-extension</key>
@@ -139,10 +138,10 @@
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>com.chrismack.locus</string>
+			<string>com.autofarm.gps</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>locus</string>
+				<string>autofarm</string>
 			</array>
 		</dict>
 	</array>

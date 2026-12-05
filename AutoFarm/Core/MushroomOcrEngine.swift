@@ -10,6 +10,8 @@ public struct MushroomOcrResult {
     public var totalMillis: Int64
     public var landmark: String
     public var rawText: String
+    public var didSucceed: Bool
+    public var errorMessage: String?
 
     public init(
         mushroomName: String = "活動蘑菇",
@@ -19,7 +21,9 @@ public struct MushroomOcrResult {
         seconds: Int = 0,
         totalMillis: Int64 = 0,
         landmark: String = "",
-        rawText: String = ""
+        rawText: String = "",
+        didSucceed: Bool = false,
+        errorMessage: String? = nil
     ) {
         self.mushroomName = mushroomName
         self.days = days
@@ -29,6 +33,8 @@ public struct MushroomOcrResult {
         self.totalMillis = totalMillis
         self.landmark = landmark
         self.rawText = rawText
+        self.didSucceed = didSucceed
+        self.errorMessage = errorMessage
     }
 }
 
@@ -38,17 +44,26 @@ public struct OcrRecognizedLine {
 }
 
 public enum MushroomOcrEngine {
+    private static let nonAlphaNumRegex = try? NSRegularExpression(pattern: "[^\\u4e00-\\u9fa5a-zA-Z0-9]")
+    private static let dayRegex = try? NSRegularExpression(pattern: "(\\d+)\\s*[日天]")
+    private static let hourRegex = try? NSRegularExpression(pattern: "(\\d+)\\s*(?:小時|時)")
+    private static let minRegex = try? NSRegularExpression(pattern: "(\\d+)\\s*分(?:鐘)?")
+    private static let secRegex = try? NSRegularExpression(pattern: "(\\d+)\\s*秒")
 
     /// 使用 Apple Vision 框架對圖片進行繁體中文高精度 OCR 辨識
     public static func recognize(image: UIImage, completion: @escaping (MushroomOcrResult) -> Void) {
-        guard let cgImage = image.cgImage else {
-            completion(MushroomOcrResult())
+        guard let cgImage = extractCGImage(from: image) else {
+            completion(MushroomOcrResult(didSucceed: false, errorMessage: "無法讀取圖片影像資料"))
             return
         }
 
         let request = VNRecognizeTextRequest { request, error in
-            guard error == nil, let observations = request.results as? [VNRecognizedTextObservation] else {
-                completion(MushroomOcrResult())
+            if let error {
+                completion(MushroomOcrResult(didSucceed: false, errorMessage: error.localizedDescription))
+                return
+            }
+            guard let observations = request.results as? [VNRecognizedTextObservation] else {
+                completion(MushroomOcrResult(didSucceed: false, errorMessage: "無法取得 OCR 辨識結果"))
                 return
             }
 
@@ -62,16 +77,11 @@ public enum MushroomOcrEngine {
             }
 
             let rawText = fullTextList.joined(separator: "\n")
-
-            // 1. 辨識蘑菇種類名稱
+            let landmark = parseLandmark(lines: recognizedLines)
             let mushroomName = parseMushroomName(lines: recognizedLines, rawText: rawText)
-
-            // 2. 辨識剩餘時間
             let timeRes = parseRemainingTime(lines: recognizedLines, rawText: rawText)
 
-            // 3. 辨識頂部地標 (畫面高度 8% ~ 32% 處)
-            let landmark = parseLandmark(lines: recognizedLines)
-
+            let hasMeaningfulContent = !rawText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             let result = MushroomOcrResult(
                 mushroomName: mushroomName,
                 days: timeRes.days,
@@ -80,7 +90,9 @@ public enum MushroomOcrEngine {
                 seconds: timeRes.seconds,
                 totalMillis: timeRes.totalMillis,
                 landmark: landmark,
-                rawText: rawText
+                rawText: rawText,
+                didSucceed: hasMeaningfulContent,
+                errorMessage: hasMeaningfulContent ? nil : "圖片中未偵測到可辨識的蘑菇或倒數文字"
             )
 
             completion(result)
@@ -95,17 +107,26 @@ public enum MushroomOcrEngine {
             do {
                 try handler.perform([request])
             } catch {
-                completion(MushroomOcrResult())
+                completion(MushroomOcrResult(didSucceed: false, errorMessage: error.localizedDescription))
             }
         }
     }
 
-    // MARK: - 蘑菇種類解析 (1:1 對齊安卓 MushroomOcrEngine)
+    private static func extractCGImage(from image: UIImage) -> CGImage? {
+        if let cg = image.cgImage { return cg }
+        if let ci = image.ciImage {
+            let ctx = CIContext()
+            return ctx.createCGImage(ci, from: ci.extent)
+        }
+        return nil
+    }
+
+    // MARK: - 蘑菇種類解析
     private static func parseMushroomName(lines: [OcrRecognizedLine], rawText: String) -> String {
-        // 先尋找明確帶有「蘑菇」或「菇」的文字行
+        // 優先找「整行長度適中且明確出現蘑菇名」的行，避免誤把「某某菇園地標」抓進來
         for line in lines {
             let t = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.contains("蘑菇") || t.contains("菇") {
+            if t.contains("蘑菇") && t.count <= 20 {
                 let normalized = normalizeMushroomText(t)
                 if !normalized.isEmpty {
                     return normalized
@@ -113,20 +134,24 @@ public enum MushroomOcrEngine {
             }
         }
 
-        // 若無直接包含「蘑菇」，檢查全文中是否有相關組合
-        let knownElements = ["萬聖節", "活動", "水晶", "火", "水", "電", "毒", "冰", "藍", "紅", "黃", "灰", "白", "粉", "紫"]
-        let knownSizes = ["巨大", "大", "一般", "小"]
+        // 先行比對多字元活動詞彙與「大小+元素」組合，避免單字「大」「小」「火」「藍」誤中地標
+        if rawText.contains("萬聖節") { return normalizeMushroomText("萬聖節") }
+        if rawText.contains("活動蘑菇") || rawText.contains("神秘蘑菇") { return normalizeMushroomText("活動蘑菇") }
 
-        for size in knownSizes {
+        let knownElements = ["水晶", "火", "水", "電", "毒", "冰", "藍", "紅", "黃", "灰", "白", "粉", "紫"]
+        let knownSizes = ["巨大", "一般", "大", "小"]
+        let presentSizes = knownSizes.filter { rawText.contains($0) }
+
+        for size in presentSizes {
             for elem in knownElements {
-                if rawText.contains(size) && rawText.contains(elem) {
+                if rawText.contains("\(size)\(elem)") || rawText.contains("\(size)的\(elem)") {
                     return normalizeMushroomText("\(size)\(elem)")
                 }
             }
         }
 
         for elem in knownElements {
-            if rawText.contains(elem) {
+            if rawText.contains("\(elem)色蘑菇") || rawText.contains("\(elem)蘑菇") || rawText.contains("\(elem)菇") {
                 return normalizeMushroomText(elem)
             }
         }
@@ -135,8 +160,13 @@ public enum MushroomOcrEngine {
     }
 
     private static func normalizeMushroomText(_ text: String) -> String {
-        // 清除標點符號與特殊符號
-        var clean = text.replacingOccurrences(of: "[^\\u4e00-\\u9fa5a-zA-Z0-9]", with: "", options: .regularExpression)
+        var clean: String
+        if let regex = nonAlphaNumRegex {
+            let ns = text as NSString
+            clean = regex.stringByReplacingMatches(in: text, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+        } else {
+            clean = text
+        }
         if clean.hasSuffix("的") {
             clean = String(clean.dropLast())
         }
@@ -158,7 +188,6 @@ public enum MushroomOcrEngine {
             return isHalloween ? "\(sizePrefix)活動蘑菇 (萬聖節)" : "\(sizePrefix)活動蘑菇"
         }
 
-        // 確保以「蘑菇」結尾
         if !clean.hasSuffix("蘑菇") {
             if clean.hasSuffix("菇") {
                 clean = String(clean.dropLast()) + "蘑菇"
@@ -169,7 +198,7 @@ public enum MushroomOcrEngine {
         return clean
     }
 
-    // MARK: - 剩餘時間解析 (1:1 對齊安卓時間正規表達式)
+    // MARK: - 剩餘時間解析
     private struct RemainingTimeResult {
         var days: Int = 0
         var hours: Int = 0
@@ -180,26 +209,29 @@ public enum MushroomOcrEngine {
 
     private static func parseRemainingTime(lines: [OcrRecognizedLine], rawText: String) -> RemainingTimeResult {
         var candidates: [String] = []
+        var seen = Set<String>()
 
-        // 優先搜尋含有「剩下」或「剩餘」的行
+        func appendCandidate(_ s: String) {
+            if seen.insert(s).inserted {
+                candidates.append(s)
+            }
+        }
+
         for line in lines {
             let t = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if t.contains("剩下") || t.contains("剩餘") {
-                candidates.append(t)
+                appendCandidate(t)
             }
         }
 
-        // 搜尋包含時間單位的行
         for line in lines {
             let t = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if t.contains("小時") || t.contains("日") || t.contains("天") || t.contains("分") {
-                if !candidates.contains(t) {
-                    candidates.append(t)
-                }
+            if t.contains("小時") || t.contains("日") || t.contains("天") || t.contains("分") || t.contains("秒") {
+                appendCandidate(t)
             }
         }
 
-        candidates.append(rawText)
+        appendCandidate(rawText)
 
         for candidate in candidates {
             let parsed = extractTimeFromText(candidate)
@@ -212,51 +244,31 @@ public enum MushroomOcrEngine {
     }
 
     private static func extractTimeFromText(_ text: String) -> RemainingTimeResult {
-        var days = 0
-        var hours = 0
-        var minutes = 0
-        var seconds = 0
-
-        // 搜尋 日/天
-        if let match = firstMatch(pattern: "(\\d+)\\s*[日天]", in: text) {
-            days = Int(match) ?? 0
-        }
-
-        // 搜尋 小時/時
-        if let match = firstMatch(pattern: "(\\d+)\\s*(?:小時|時)", in: text) {
-            hours = Int(match) ?? 0
-        }
-
-        // 搜尋 分/分鐘
-        if let match = firstMatch(pattern: "(\\d+)\\s*分(?:鐘)?", in: text) {
-            minutes = Int(match) ?? 0
-        }
-
-        // 搜尋 秒
-        if let match = firstMatch(pattern: "(\\d+)\\s*秒", in: text) {
-            seconds = Int(match) ?? 0
-        }
+        let days = Int(firstMatch(regex: dayRegex, in: text) ?? "") ?? 0
+        let hours = Int(firstMatch(regex: hourRegex, in: text) ?? "") ?? 0
+        let minutes = Int(firstMatch(regex: minRegex, in: text) ?? "") ?? 0
+        let seconds = Int(firstMatch(regex: secRegex, in: text) ?? "") ?? 0
 
         let totalSec = Int64(days) * 86400 + Int64(hours) * 3600 + Int64(minutes) * 60 + Int64(seconds)
-        let totalMillis = totalSec * 1000
-
-        return RemainingTimeResult(days: days, hours: hours, minutes: minutes, seconds: seconds, totalMillis: totalMillis)
+        return RemainingTimeResult(
+            days: days,
+            hours: hours,
+            minutes: minutes,
+            seconds: seconds,
+            totalMillis: totalSec * 1000
+        )
     }
 
-    private static func firstMatch(pattern: String, in text: String) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+    private static func firstMatch(regex: NSRegularExpression?, in text: String) -> String? {
+        guard let regex else { return nil }
         let ns = text as NSString
-        let match = regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length))
-        if let m = match, m.numberOfRanges >= 2 {
-            return ns.substring(with: m.range(at: 1))
-        }
-        return nil
+        guard let m = regex.firstMatch(in: text, options: [], range: NSRange(location: 0, length: ns.length)),
+              m.numberOfRanges >= 2 else { return nil }
+        return ns.substring(with: m.range(at: 1))
     }
 
     // MARK: - 頂部地標解析 (畫面高度 8% ~ 32% 處)
     private static func parseLandmark(lines: [OcrRecognizedLine]) -> String {
-        // Vision 座標系：原點在左下角 (0,0)，頂部 y 接近 1.0
-        // 畫面頂部 8% ~ 32% 在 Vision 中對應 y 約在 0.68 ~ 0.92
         let topLines = lines.filter { line in
             let centerY = line.boundingBox.midY
             return centerY >= 0.65 && centerY <= 0.95
@@ -270,7 +282,6 @@ public enum MushroomOcrEngine {
         for line in topLines {
             let t = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
             if t.count >= 2 && !ignoreWords.contains(where: { t.contains($0) }) {
-                // 排除純數字或時間
                 if !t.allSatisfy({ $0.isNumber || $0 == ":" || $0.isWhitespace }) {
                     return t
                 }

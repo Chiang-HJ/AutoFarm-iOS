@@ -19,10 +19,6 @@ public struct PreFlightPlantingSheet: View {
 
     // 觀測站登入表單狀態
     @State private var isLoginSectionExpanded: Bool = false
-    @State private var loginEmail: String = ""
-    @State private var loginPass: String = ""
-    @State private var isLoggingIn: Bool = false
-    @State private var loginError: String? = nil
 
     @State private var isSubmittingOccupy: Bool = false
     @State private var occupyError: String? = nil
@@ -73,34 +69,12 @@ public struct PreFlightPlantingSheet: View {
                             }
 
                             if isLoginSectionExpanded {
-                                VStack(spacing: 8) {
-                                    TextField("觀測站 Email", text: $loginEmail)
-                                        .textFieldStyle(RoundedBorderTextFieldStyle())
-                                        .autocapitalization(.none)
-                                        .keyboardType(.emailAddress)
-
-                                    SecureField("觀測站密碼", text: $loginPass)
-                                        .textFieldStyle(RoundedBorderTextFieldStyle())
-
-                                    if let err = loginError {
-                                        Text(err)
-                                            .font(.system(size: 11))
-                                            .foregroundColor(.red)
+                                StationInlineLoginForm {
+                                    self.isLoginSectionExpanded = false
+                                    if self.planterNickname.isEmpty || self.planterNickname == "花友" {
+                                        self.planterNickname = self.station.stationDisplayName
                                     }
-
-                                    Button(action: handleStationLogin) {
-                                        HStack {
-                                            if isLoggingIn { ProgressView() }
-                                            Text(isLoggingIn ? "連線驗證中..." : "登入並綁定觀測站")
-                                                .font(.system(size: 13, weight: .bold))
-                                        }
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 8)
-                                        .background(Color.blue)
-                                        .foregroundColor(.white)
-                                        .cornerRadius(8)
-                                    }
-                                    .disabled(isLoggingIn)
+                                    self.station.fetchFlowerPoints()
                                 }
                                 .padding(.top, 4)
                             }
@@ -111,12 +85,24 @@ public struct PreFlightPlantingSheet: View {
                 // 2. 自動匹配目標花田
                 Section(header: Text("目標花田配對 (卡位對象)")) {
                     if station.allPoints.isEmpty {
-                        HStack {
-                            ProgressView()
-                            Spacer().frame(width: 8)
-                            Text("正在載入觀測站花田點位...")
-                                .font(.system(size: 13))
-                                .foregroundColor(.secondary)
+                        if station.isSyncing {
+                            HStack {
+                                ProgressView()
+                                Spacer().frame(width: 8)
+                                Text("正在載入觀測站花田點位...")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.secondary)
+                            }
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(station.stationAuthError ?? "尚未載入觀測站花田清單")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(.secondary)
+                                Button("重新載入花田清單") {
+                                    station.fetchFlowerPoints()
+                                }
+                                .font(.system(size: 13, weight: .semibold))
+                            }
                         }
                     } else {
                         Picker("選擇目標花田", selection: $selectedPointIndex) {
@@ -260,32 +246,12 @@ public struct PreFlightPlantingSheet: View {
             self.planterNickname = "花友"
         }
 
-        // 自動比對目標花苞
+        // 自動比對目標花苞；未匹配時保留 -1（不自動亂指第一朵）
         let firstCoord: CLLocationCoordinate2D? = route.nodes.first.map { CLLocationCoordinate2D(latitude: $0.lat, longitude: $0.lng) }
         if let match = station.findMatchingFlower(for: route.name, firstPointCoord: firstCoord) {
             self.selectedPointIndex = match.index
-        } else if let firstPt = station.allPoints.first {
-            self.selectedPointIndex = firstPt.index
-        }
-    }
-
-    private func handleStationLogin() {
-        guard !loginEmail.isEmpty, !loginPass.isEmpty else {
-            loginError = "請輸入 Email 與密碼"
-            return
-        }
-        isLoggingIn = true
-        loginError = nil
-        station.loginToStation(email: loginEmail, pass: loginPass) { success, msg in
-            self.isLoggingIn = false
-            if success {
-                self.isLoginSectionExpanded = false
-                if self.planterNickname.isEmpty || self.planterNickname == "花友" {
-                    self.planterNickname = self.station.stationDisplayName
-                }
-            } else {
-                self.loginError = msg
-            }
+        } else {
+            self.selectedPointIndex = -1
         }
     }
 
@@ -296,7 +262,7 @@ public struct PreFlightPlantingSheet: View {
         }
 
         guard let duration = StationCountdownPreference.resolveDurationHours(preset: selectedDurationHours, customText: customHoursText) else {
-            occupyError = "請輸入有效的自訂小時數 (須大於 0)"
+            occupyError = "請輸入有效的自訂小時數 (須大於 0 且不超過 168)"
             return
         }
         StationCountdownPreference.save(
@@ -317,13 +283,16 @@ public struct PreFlightPlantingSheet: View {
             planterNickname: planterNickname.isEmpty ? "花友" : planterNickname,
             durationHours: duration,
             isHidden: isHiddenCountdown,
-            remark: optionalRemark
+            remark: optionalRemark,
+            boundRouteName: route.name
         ) { success, msg in
             self.isSubmittingOccupy = false
             if success {
                 dismiss()
                 onStartRoute()
-                session.showToast("已成功鎖定觀測站【\(pName)】！進入第二圈時將自動倒數")
+                let durStr = duration.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(duration))h" : "\(duration)h"
+                let hideNote = isHiddenCountdown ? "・隱藏倒數" : ""
+                session.showToast("已鎖定觀測站【\(pName)】(\(durStr)\(hideNote))，第二圈自動倒數")
             } else {
                 self.occupyError = msg
             }

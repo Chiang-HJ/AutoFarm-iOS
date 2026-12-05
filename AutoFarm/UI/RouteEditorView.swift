@@ -256,13 +256,13 @@ public struct RouteEditorView: View {
             label: "航點 #\(nodes.count + 1)"
         )
         nodes.append(node)
-        session.toastMessage = "已加入目前位置航點！"
+        session.showToast("已加入目前位置航點！")
     }
 
     // MARK: - 儲存所有變更
     private func saveChanges() {
         guard !nodes.isEmpty else {
-            session.toastMessage = "路線不能為空，請至少保留 1 個航點！"
+            session.showToast("路線不能為空，請至少保留 1 個航點！", isError: true)
             return
         }
         db.updateRoute(
@@ -272,7 +272,7 @@ public struct RouteEditorView: View {
             tag: routeTag,
             note: routeNote
         )
-        session.toastMessage = "路線 [\(routeName)] 點位已成功儲存！"
+        session.showToast("路線 [\(routeName)] 點位已成功儲存！")
         dismiss()
     }
 
@@ -294,17 +294,20 @@ public struct RouteEditorView: View {
 
                 Section {
                     Button("加入航點") {
-                        if let lat = Double(newLatStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-                           let lng = Double(newLngStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                            let node = RouteNode(
-                                lat: lat,
-                                lng: lng,
-                                waitTimeSec: newWaitSec,
-                                label: newLabelStr.isEmpty ? nil : newLabelStr
-                            )
-                            nodes.append(node)
-                            isAddNodePresented = false
+                        guard let lat = Double(newLatStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                              let lng = Double(newLngStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                              EngineMath.isValidCoordinate(lat: lat, lng: lng) else {
+                            session.showToast("經緯度格式或範圍無效 (緯度 -90~90，經度 -180~180)", isError: true)
+                            return
                         }
+                        let node = RouteNode(
+                            lat: lat,
+                            lng: lng,
+                            waitTimeSec: newWaitSec,
+                            label: newLabelStr.isEmpty ? nil : newLabelStr
+                        )
+                        nodes.append(node)
+                        isAddNodePresented = false
                     }
                     .font(.headline)
                     .foregroundColor(.blue)
@@ -333,15 +336,18 @@ public struct RouteEditorView: View {
 
                 Section {
                     Button("確認修改") {
-                        if let idx = editingNodeIndex,
-                           let lat = Double(editLatStr.trimmingCharacters(in: .whitespacesAndNewlines)),
-                           let lng = Double(editLngStr.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                            nodes[idx].lat = lat
-                            nodes[idx].lng = lng
-                            nodes[idx].waitTimeSec = editWaitSec
-                            nodes[idx].label = editLabelStr.isEmpty ? nil : editLabelStr
-                            editingNodeIndex = nil
+                        guard let idx = editingNodeIndex,
+                              let lat = Double(editLatStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                              let lng = Double(editLngStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                              EngineMath.isValidCoordinate(lat: lat, lng: lng) else {
+                            session.showToast("經緯度格式或範圍無效 (緯度 -90~90，經度 -180~180)", isError: true)
+                            return
                         }
+                        nodes[idx].lat = lat
+                        nodes[idx].lng = lng
+                        nodes[idx].waitTimeSec = editWaitSec
+                        nodes[idx].label = editLabelStr.isEmpty ? nil : editLabelStr
+                        editingNodeIndex = nil
                     }
                     .font(.headline)
                     .foregroundColor(.blue)

@@ -7,9 +7,15 @@ public final class SilentAudioKeepAlive: NSObject, AVAudioPlayerDelegate {
     public static let shared = SilentAudioKeepAlive()
 
     private var player: AVAudioPlayer?
-    private var wasActive = false
+    private var activeOwners = Set<String>()
+    private let stateLock = NSLock()
+    private var wasActive: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return !activeOwners.isEmpty
+    }
 
-    public override init() {
+    private override init() {
         super.init()
         setupNotifications()
     }
@@ -41,16 +47,37 @@ public final class SilentAudioKeepAlive: NSObject, AVAudioPlayerDelegate {
         )
     }
 
-    public func start() {
-        wasActive = true
-        ensurePlaying()
+    public func start(owner: String = "simulation") {
+        stateLock.lock()
+        activeOwners.insert(owner)
+        stateLock.unlock()
+        if Thread.isMainThread {
+            ensurePlaying()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.ensurePlaying()
+            }
+        }
     }
 
-    public func stop() {
-        wasActive = false
-        player?.stop()
-        player = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    public func stop(owner: String = "simulation") {
+        stateLock.lock()
+        activeOwners.remove(owner)
+        let shouldStop = activeOwners.isEmpty
+        stateLock.unlock()
+        guard shouldStop else { return }
+
+        let performStop = { [weak self] in
+            guard let self = self, !self.wasActive else { return }
+            self.player?.stop()
+            self.player = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        if Thread.isMainThread {
+            performStop()
+        } else {
+            DispatchQueue.main.async(execute: performStop)
+        }
     }
 
     public func ensurePlaying() {

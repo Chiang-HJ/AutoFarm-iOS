@@ -16,31 +16,45 @@ public final class ClipboardDetector: ObservableObject {
     public static let shared = ClipboardDetector()
 
     @Published public var activeItem: DetectedClipboardItem? = nil
-    @Published public var isDetectionEnabled: Bool = true
+    @Published public var isDetectionEnabled: Bool = false
+
+    private static let enabledKey = "AutoFarm_ClipboardDetection_OptIn"
+    private static let bracketRegex = try? NSRegularExpression(pattern: "[【\\[\\(]([^】\\]\\)]+)[】\\]\\)]")
+    private static let queryRegex = try? NSRegularExpression(pattern: "[?&](?:q|query|ll|center|daddr)=([^&#]+)", options: .caseInsensitive)
+    private static let atRegex = try? NSRegularExpression(pattern: "@(-?\\d{1,3}\\.\\d+),(-?\\d{1,3}\\.\\d+)")
 
     private var lastHandledText: String? = nil
     private var lastIgnoredText: String? = nil
 
     private init() {
-        self.isDetectionEnabled = UserDefaults.standard.object(forKey: "AutoFarm_ClipboardDetection") as? Bool ?? true
+        // 預設關閉自動前景剪貼簿偵測，避免 iOS 16+ 每次切換 App 彈出「允許貼上」提示；使用者可在設定手動開啟。
+        if let saved = UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool {
+            self.isDetectionEnabled = saved
+        } else {
+            self.isDetectionEnabled = false
+        }
     }
 
     public func setEnabled(_ enabled: Bool) {
         self.isDetectionEnabled = enabled
-        UserDefaults.standard.set(enabled, forKey: "AutoFarm_ClipboardDetection")
+        UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
         if !enabled {
             self.activeItem = nil
         }
     }
 
-    /// 在 App 啟動或由背景返回前景時主動觸發檢測
+    /// 僅在使用者於設定主動開啟自動偵測時，於返回前景檢測剪貼簿座標
     public func checkClipboardOnForeground() {
         guard isDetectionEnabled else { return }
+        detectNow(bypassDuplicates: false)
+    }
+
+    /// 供使用者手動點擊貼上觸發檢測（不受自動偵測開關限制）
+    public func detectNow(bypassDuplicates: Bool = true) {
         guard UIPasteboard.general.hasStrings else { return }
         guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return }
 
-        // 避免重複提示同一個字串
-        if text == lastHandledText || text == lastIgnoredText {
+        if !bypassDuplicates && (text == lastHandledText || text == lastIgnoredText) {
             return
         }
 
@@ -51,7 +65,6 @@ public final class ClipboardDetector: ObservableObject {
         }
     }
 
-    /// 手動忽略目前偵測到的項目
     public func dismiss() {
         if let current = activeItem {
             lastIgnoredText = current.rawText
@@ -59,7 +72,6 @@ public final class ClipboardDetector: ObservableObject {
         self.activeItem = nil
     }
 
-    /// 標記為已處理（例如點擊瞬移、儲存）
     public func markHandled() {
         if let current = activeItem {
             lastHandledText = current.rawText
@@ -76,60 +88,48 @@ public final class ClipboardDetector: ObservableObject {
         var candidateLng: Double? = nil
         var candidateLabel: String? = nil
 
-        // 1. 萃取方括號或括弧內的標籤 (例如：[大安公園] 25.033, 121.564)
-        let bracketPattern = "[【\\[\\(]([^】\\]\\)]+)[】\\]\\)]"
-        if let bracketRegex = try? NSRegularExpression(pattern: bracketPattern) {
+        if let bracketRegex = Self.bracketRegex {
             let ns = trimmed as NSString
             if let match = bracketRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
                 candidateLabel = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
 
-        // 2. 檢測 Google Maps / Apple Maps 網址參數
         if trimmed.contains("google.com/maps") || trimmed.contains("maps.app.goo.gl") || trimmed.contains("goo.gl/maps") || trimmed.contains("maps.apple.com") {
-            let queryPattern = "[?&](?:q|query|ll|center|daddr)=([^&#]+)"
-            if let queryRegex = try? NSRegularExpression(pattern: queryPattern, options: .caseInsensitive) {
+            if let queryRegex = Self.queryRegex {
                 let ns = trimmed as NSString
                 if let match = queryRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
                     let paramVal = ns.substring(with: match.range(at: 1))
-                    if let decoded = paramVal.removingPercentEncoding {
-                        if let coords = extractLatLng(from: decoded) {
-                            candidateLat = coords.lat
-                            candidateLng = coords.lng
-                        }
+                    if let decoded = paramVal.removingPercentEncoding,
+                       let coords = EngineMath.extractFirstCoordinatePair(from: decoded, allowEastAsiaHeuristic: true) {
+                        candidateLat = coords.lat
+                        candidateLng = coords.lng
                     }
                 }
             }
 
-            // 檢查路徑 @lat,lng 格式 (例如 google.com/maps/@25.033964,121.564468,17z)
-            if candidateLat == nil {
-                let atPattern = "@(-?\\d{1,3}\\.\\d+),(-?\\d{1,3}\\.\\d+)"
-                if let atRegex = try? NSRegularExpression(pattern: atPattern) {
-                    let ns = trimmed as NSString
-                    if let match = atRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
-                        let s1 = ns.substring(with: match.range(at: 1))
-                        let s2 = ns.substring(with: match.range(at: 2))
-                        if let v1 = Double(s1), let v2 = Double(s2) {
-                            let norm = normalizeLatLng(first: v1, second: v2)
-                            candidateLat = norm.lat
-                            candidateLng = norm.lng
-                        }
+            if candidateLat == nil, let atRegex = Self.atRegex {
+                let ns = trimmed as NSString
+                if let match = atRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) {
+                    let s1 = ns.substring(with: match.range(at: 1))
+                    let s2 = ns.substring(with: match.range(at: 2))
+                    if let v1 = Double(s1), let v2 = Double(s2),
+                       let norm = EngineMath.validateAndNormalizeCoordinates(first: v1, second: v2, allowEastAsiaHeuristic: true) {
+                        candidateLat = norm.lat
+                        candidateLng = norm.lng
                     }
                 }
             }
         }
 
-        // 3. 一般文字正規表達式比對 (支援換行、中文前綴、逗號或空格分隔)
         if candidateLat == nil || candidateLng == nil {
-            if let coords = extractLatLng(from: trimmed) {
+            if let coords = EngineMath.extractFirstCoordinatePair(from: trimmed, allowEastAsiaHeuristic: true) {
                 candidateLat = coords.lat
                 candidateLng = coords.lng
             }
         }
 
         guard let lat = candidateLat, let lng = candidateLng else { return nil }
-
-        // 清理標籤
         let finalLabel = candidateLabel ?? cleanLabelText(trimmed)
 
         return DetectedClipboardItem(
@@ -138,32 +138,6 @@ public final class ClipboardDetector: ObservableObject {
             label: finalLabel.isEmpty ? nil : finalLabel,
             rawText: trimmed
         )
-    }
-
-    private func extractLatLng(from text: String) -> (lat: Double, lng: Double)? {
-        let pattern = "(-?\\d{1,3}\\.\\d{2,})[^0-9.-]+?(-?\\d{1,3}\\.\\d{2,})"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
-        let ns = text as NSString
-        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) else { return nil }
-
-        if match.numberOfRanges >= 3 {
-            let s1 = ns.substring(with: match.range(at: 1))
-            let s2 = ns.substring(with: match.range(at: 2))
-            if let v1 = Double(s1), let v2 = Double(s2) {
-                return normalizeLatLng(first: v1, second: v2)
-            }
-        }
-        return nil
-    }
-
-    private func normalizeLatLng(first: Double, second: Double) -> (lat: Double, lng: Double) {
-        if abs(first) > 90.0 && abs(second) <= 90.0 {
-            return (second, first)
-        }
-        if first > 70.0 && first <= 180.0 && second >= -90.0 && second <= 50.0 {
-            return (second, first)
-        }
-        return (first, second)
     }
 
     private func cleanLabelText(_ text: String) -> String {

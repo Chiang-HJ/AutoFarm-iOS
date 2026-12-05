@@ -1,79 +1,206 @@
 import Foundation
 import idevice
 
+struct LocationPushOutcome {
+    let resolvedDeviceIP: String
+}
+
 enum LocationEngineError: LocalizedError {
     case invalidIP
-    case pairingRead
-    case tunnelCreate
-    case remoteServer
-    case simulationCreate
-    case locationSet
-    case locationClear
+    case pairingRead(String)
+    case tunnelCreate(String)
+    case remoteServer(String)
+    case simulationCreate(String)
+    case locationSet(String)
+    case locationClear(String)
+    case cancelled
     case notActive
 
     var errorDescription: String? {
         switch self {
-        case .invalidIP: return "Tunnel IP 無效 (預設為 10.7.1.1 或 10.7.0.1)"
-        case .pairingRead: return "無法讀取配對憑證檔 (.plist)"
-        case .tunnelCreate: return "無法建立通道 (請確認 LocalDevVPN 已連線)：\(LocationEngine.lastDetailedError)"
-        case .remoteServer: return "通道已連線但 RemoteXPC 握手失敗：\(LocationEngine.lastDetailedError)"
-        case .simulationCreate: return "無法啟動模擬服務 (請確認 iPhone 開發者模式已開啟)：\(LocationEngine.lastDetailedError)"
-        case .locationSet: return "寫入虛擬座標失敗：\(LocationEngine.lastDetailedError)"
-        case .locationClear: return "清除虛擬定位失敗"
-        case .notActive: return "無作用中的定位模擬"
-        }
-    }
-
-    static func from(code: Int32) -> LocationEngineError {
-        switch code {
-        case 1: return .invalidIP
-        case 2: return .pairingRead
-        case 3: return .tunnelCreate
-        case 9: return .remoteServer
-        case 10: return .simulationCreate
-        case 11: return .locationSet
-        case 12: return .locationClear
-        default: return .locationSet
+        case .invalidIP:
+            return "Tunnel IP 無效 (預設為 10.7.1.1 或 10.7.0.1)"
+        case .pairingRead(let detail):
+            return detail.isEmpty ? "找不到有效的 RPPairing 憑證檔案（請先在設定中點擊「剪貼簿貼上憑證」或「匯入配對檔案」）" : detail
+        case .tunnelCreate(let detail):
+            return "無法建立通道 (請確認 LocalDevVPN 已連線)：\(detail)"
+        case .remoteServer(let detail):
+            return "通道已連線但 RemoteXPC 握手失敗：\(detail)"
+        case .simulationCreate(let detail):
+            return "無法啟動模擬服務 (請確認 iPhone 開發者模式已開啟)：\(detail)"
+        case .locationSet(let detail):
+            return "寫入虛擬座標失敗：\(detail)"
+        case .locationClear(let detail):
+            return detail.isEmpty ? "清除虛擬定位失敗" : "清除虛擬定位失敗：\(detail)"
+        case .cancelled:
+            return "定位操作已中止"
+        case .notActive:
+            return "無作用中的定位模擬"
         }
     }
 }
 
-/// Thin Swift wrapper around idevice’s DVT location simulation (injects into locationd).
+/// Thin Swift wrapper around idevice's DVT location simulation (injects into locationd).
+/// Uses a coalesced latest-wins single-slot mailbox plus a monotonic generation counter
+/// so stalled tunnel calls never pile up or resurrect spoofing after `clearAsync`.
 enum LocationEngine {
     private static let queue = DispatchQueue(label: "com.chrismack.locus.location", qos: .userInitiated)
+    private static let stateLock = NSLock()
 
+    // Protected by `queue`
     private static var adapter: OpaquePointer?
     private static var handshake: OpaquePointer?
     private static var remoteServer: OpaquePointer?
     private static var locationSimulation: OpaquePointer?
+    private static var activeConnectedIP: String = ""
 
-    private static let ok: Int32 = 0
-    private static let invalidIP: Int32 = 1
-    private static let pairingRead: Int32 = 2
-    private static let tunnelCreate: Int32 = 3
-    private static let remoteServerCode: Int32 = 9
-    private static let simulationCreate: Int32 = 10
-    private static let locationSet: Int32 = 11
-    private static let locationClear: Int32 = 12
-
-    static var isSessionActive: Bool { locationSimulation != nil }
-
-    static func set(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Result<Void, LocationEngineError> {
-        var result: Result<Void, LocationEngineError> = .failure(.locationSet)
-        queue.sync {
-            let code = setLocked(latitude: latitude, longitude: longitude, pairingPath: pairingPath, deviceIP: deviceIP)
-            result = code == ok ? .success(()) : .failure(.from(code: code))
-        }
-        return result
+    // Protected by `stateLock`
+    private struct PendingMoveRequest {
+        let latitude: Double
+        let longitude: Double
+        let pairingPath: String
+        let deviceIP: String
+        let generation: UInt64
+        let completion: ((Result<LocationPushOutcome, LocationEngineError>) -> Void)?
     }
 
-    static func clear(pairingPath: String = "", deviceIP: String = "") -> Result<Void, LocationEngineError> {
-        var result: Result<Void, LocationEngineError> = .failure(.notActive)
-        queue.sync {
-            let code = clearLocked(pairingPath: pairingPath, deviceIP: deviceIP)
-            result = code == ok ? .success(()) : .failure(.from(code: code))
+    private static var currentGeneration: UInt64 = 1
+    private static var pendingMove: PendingMoveRequest?
+    private static var isDrainScheduled: Bool = false
+
+    static var isSessionActive: Bool {
+        queue.sync { locationSimulation != nil }
+    }
+
+    static var generation: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return currentGeneration
+    }
+
+    /// 供高頻巡航／錨定心跳呼叫：單槽最新值合併，絕不累積過期封包。
+    static func submitMovePush(
+        latitude: Double,
+        longitude: Double,
+        pairingPath: String,
+        deviceIP: String,
+        generation expectedGeneration: UInt64? = nil,
+        completion: ((Result<LocationPushOutcome, LocationEngineError>) -> Void)? = nil
+    ) {
+        stateLock.lock()
+        let activeGen = currentGeneration
+        if let expected = expectedGeneration, expected != activeGen {
+            stateLock.unlock()
+            completion?(.failure(.cancelled))
+            return
         }
-        return result
+        pendingMove = PendingMoveRequest(
+            latitude: latitude,
+            longitude: longitude,
+            pairingPath: pairingPath,
+            deviceIP: deviceIP,
+            generation: activeGen,
+            completion: completion
+        )
+        let shouldSchedule = !isDrainScheduled
+        if shouldSchedule {
+            isDrainScheduled = true
+        }
+        stateLock.unlock()
+
+        if shouldSchedule {
+            queue.async {
+                drainPendingMoves()
+            }
+        }
+    }
+
+    /// 供明確握手測試或啟動路線預檢呼叫，等待實際結果（仍檢查 generation 防止停止後復活）。
+    static func setAndVerify(
+        latitude: Double,
+        longitude: Double,
+        pairingPath: String,
+        deviceIP: String,
+        completion: @escaping (Result<LocationPushOutcome, LocationEngineError>) -> Void
+    ) {
+        stateLock.lock()
+        pendingMove = nil
+        let targetGen = currentGeneration
+        stateLock.unlock()
+
+        queue.async {
+            stateLock.lock()
+            let stillValid = (targetGen == currentGeneration)
+            stateLock.unlock()
+            guard stillValid else {
+                completion(.failure(.cancelled))
+                return
+            }
+            let result = setLocked(latitude: latitude, longitude: longitude, pairingPath: pairingPath, deviceIP: deviceIP)
+            stateLock.lock()
+            let postValid = (targetGen == currentGeneration)
+            stateLock.unlock()
+            if !postValid {
+                cleanup()
+                completion(.failure(.cancelled))
+                return
+            }
+            completion(result)
+        }
+    }
+
+    /// 非同步重置與清除 DVT 定位（絕不阻塞主執行緒，並透過 generation 遞增捨棄排隊中舊座標）。
+    static func clearAsync(
+        pairingPath: String = "",
+        deviceIP: String = "",
+        completion: ((Result<Void, LocationEngineError>) -> Void)? = nil
+    ) {
+        stateLock.lock()
+        currentGeneration &+= 1
+        pendingMove = nil
+        stateLock.unlock()
+
+        queue.async {
+            let result = clearLocked(pairingPath: pairingPath, deviceIP: deviceIP)
+            completion?(result)
+        }
+    }
+
+    private static func drainPendingMoves() {
+        while true {
+            stateLock.lock()
+            guard let req = pendingMove else {
+                isDrainScheduled = false
+                stateLock.unlock()
+                return
+            }
+            pendingMove = nil
+            let latestGen = currentGeneration
+            stateLock.unlock()
+
+            guard req.generation == latestGen else {
+                req.completion?(.failure(.cancelled))
+                continue
+            }
+
+            let result = setLocked(
+                latitude: req.latitude,
+                longitude: req.longitude,
+                pairingPath: req.pairingPath,
+                deviceIP: req.deviceIP
+            )
+
+            stateLock.lock()
+            let stillValid = (req.generation == currentGeneration)
+            stateLock.unlock()
+
+            if !stillValid {
+                cleanup()
+                req.completion?(.failure(.cancelled))
+            } else {
+                req.completion?(result)
+            }
+        }
     }
 
     private static func cleanup() {
@@ -93,100 +220,92 @@ enum LocationEngine {
             adapter_free(adapter)
             self.adapter = nil
         }
+        activeConnectedIP = ""
     }
 
-    public static var lastDetailedError: String = ""
-
     private static func extractError(_ err: UnsafeMutablePointer<IdeviceFfiError>?) -> String {
-        guard let err = err else { return "未知錯誤" }
+        guard let err else { return "未知錯誤" }
         let code = err.pointee.code
         let subCode = err.pointee.sub_code
         let msg = err.pointee.message != nil ? String(cString: err.pointee.message) : "無詳細訊息"
         return "代碼(\(code), \(subCode)): \(msg)"
     }
 
-    private static func setLocked(latitude: Double, longitude: Double, pairingPath: String, deviceIP: String) -> Int32 {
-        if let locationSimulation {
-            if let err = location_simulation_set(locationSimulation, latitude, longitude) {
-                idevice_error_free(err)
-                cleanup()
-            } else {
-                return ok
-            }
-        }
-
+    private static func openDvtSessionLocked(
+        pairingPath: String,
+        deviceIP: String
+    ) -> Result<(server: OpaquePointer, resolvedIP: String, pairingHandle: OpaquePointer), LocationEngineError> {
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = in_port_t(49152).bigEndian
-        let inetResult = deviceIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
-        guard inetResult == 1 else { return invalidIP }
+        guard deviceIP.withCString({ inet_pton(AF_INET, $0, &address.sin_addr) }) == 1 else {
+            return .failure(.invalidIP)
+        }
+
+        guard !pairingPath.isEmpty, FileManager.default.fileExists(atPath: pairingPath) else {
+            return .failure(.pairingRead("找不到 RPPairing 憑證檔案（請先在設定中點擊「剪貼簿貼上憑證」或「匯入配對檔案」）"))
+        }
 
         var pairingHandle: OpaquePointer?
-        var readSuccess = false
-        if !pairingPath.isEmpty && FileManager.default.fileExists(atPath: pairingPath) {
-            if let pairingError = pairingPath.withCString({ rp_pairing_file_read($0, &pairingHandle) }) {
-                idevice_error_free(pairingError)
-                pairingHandle = nil
-            } else if pairingHandle != nil {
-                readSuccess = true
-            }
+        if let pairingError = pairingPath.withCString({ rp_pairing_file_read($0, &pairingHandle) }) {
+            let detail = extractError(pairingError)
+            idevice_error_free(pairingError)
+            return .failure(.pairingRead("RPPairing 憑證解析失敗 (\(detail))，請重新匯入正確的 Remote Pairing (.plist) 檔案"))
+        }
+        guard let validPairing = pairingHandle else {
+            return .failure(.pairingRead("RPPairing 憑證無法載入，請重新匯入"))
         }
 
-        if !readSuccess {
-            LocationEngine.lastDetailedError = "找不到有效的 RPPairing 憑證檔案（請先在設定中點擊「剪貼簿貼上憑證」或「匯入配對檔案」）"
-            return pairingRead
-        }
+        var resolvedIP = deviceIP
+        var tempAdapter: OpaquePointer?
+        var tempHandshake: OpaquePointer?
 
-        guard let pairingHandle else { return pairingRead }
-        defer { rp_pairing_file_free(pairingHandle) }
-
-        var targetIP = deviceIP
         var providerError = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 tunnel_create_rppairing(
                     $0,
                     socklen_t(MemoryLayout<sockaddr_in>.stride),
                     "AutoFarm",
-                    pairingHandle,
+                    validPairing,
                     nil,
                     nil,
-                    &adapter,
-                    &handshake
+                    &tempAdapter,
+                    &tempHandshake
                 )
             }
         }
 
-        // 自動嘗試備用 IP (10.7.1.1 <-> 10.7.0.1 雙向容錯)
+        var failureIPNote = deviceIP
         if providerError != nil {
-            let altIP = (targetIP == "10.7.1.1") ? "10.7.0.1" : (targetIP == "10.7.0.1" ? "10.7.1.1" : "")
+            let altIP = (deviceIP == "10.7.1.1") ? "10.7.0.1" : (deviceIP == "10.7.0.1" ? "10.7.1.1" : "")
             if !altIP.isEmpty {
                 var altAddress = sockaddr_in()
                 altAddress.sin_family = sa_family_t(AF_INET)
                 altAddress.sin_port = in_port_t(49152).bigEndian
                 if altIP.withCString({ inet_pton(AF_INET, $0, &altAddress.sin_addr) }) == 1 {
                     idevice_error_free(providerError)
-                    cleanup()
+                    if let h = tempHandshake { rsd_handshake_free(h); tempHandshake = nil }
+                    if let a = tempAdapter { adapter_free(a); tempAdapter = nil }
+
                     let retryError = withUnsafePointer(to: &altAddress) { pointer in
                         pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                             tunnel_create_rppairing(
                                 $0,
                                 socklen_t(MemoryLayout<sockaddr_in>.stride),
                                 "AutoFarm",
-                                pairingHandle,
+                                validPairing,
                                 nil,
                                 nil,
-                                &adapter,
-                                &handshake
+                                &tempAdapter,
+                                &tempHandshake
                             )
                         }
                     }
                     if retryError == nil {
-                        targetIP = altIP
-                        DispatchQueue.main.async {
-                            AutoFarmSession.shared.deviceIP = altIP
-                        }
+                        resolvedIP = altIP
                         providerError = nil
                     } else {
+                        failureIPNote = "\(deviceIP) & \(altIP)"
                         providerError = retryError
                     }
                 }
@@ -196,164 +315,135 @@ enum LocationEngine {
         if let providerError {
             let detail = extractError(providerError)
             idevice_error_free(providerError)
-            cleanup()
-            lastDetailedError = "\(targetIP): \(detail)"
-            return tunnelCreate
-        }
-
-        let rawAdapter = adapter
-        let rawHandshake = handshake
-        adapter = nil
-        handshake = nil
-
-        if let remoteServerError = remote_server_connect_rsd(rawAdapter, rawHandshake, &remoteServer) {
-            let detail = extractError(remoteServerError)
-            idevice_error_free(remoteServerError)
-            cleanup()
-            lastDetailedError = "RemoteXPC 握手失敗: \(detail)"
-            return remoteServerCode
-        }
-
-        // 連線成功後儲存更新後的配對資料
-        let savePath = pairingPath.isEmpty ? PairingStore.shared.pairingPath : pairingPath
-        _ = savePath.withCString { rp_pairing_file_write(pairingHandle, $0) }
-
-        if let simError = location_simulation_new(remoteServer, &locationSimulation) {
-            let detail = extractError(simError)
-            idevice_error_free(simError)
-            cleanup()
-            lastDetailedError = "模擬服務建立失敗 (請確認開發者模式): \(detail)"
-            return simulationCreate
-        }
-        // location_simulation_new consumes/owns remote server lifecycle alongside handle
-        remoteServer = nil
-
-        if let setError = location_simulation_set(locationSimulation, latitude, longitude) {
-            let detail = extractError(setError)
-            idevice_error_free(setError)
-            cleanup()
-            lastDetailedError = "寫入座標失敗: \(detail)"
-            return locationSet
-        }
-        return ok
-    }
-
-    private static func clearLocked(pairingPath: String = "", deviceIP: String = "") -> Int32 {
-        if let sim = locationSimulation {
-            let err = location_simulation_clear(sim)
-            cleanup()
-            if let err {
-                idevice_error_free(err)
-                return locationClear
-            }
-            return ok
-        }
-
-        // 若記憶體中無活躍句柄，嘗試透過 DVT 通道重新握手並發送 clear，徹底清除系統 locationd 殘留鎖定
-        let actualPairing = !pairingPath.isEmpty ? pairingPath : PairingStore.shared.pairingPath
-        let actualIP = !deviceIP.isEmpty ? deviceIP : "10.7.1.1"
-        guard !actualPairing.isEmpty, FileManager.default.fileExists(atPath: actualPairing) else {
-            return ok
-        }
-
-        var address = sockaddr_in()
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_port = in_port_t(49152).bigEndian
-        let inetResult = actualIP.withCString { inet_pton(AF_INET, $0, &address.sin_addr) }
-        guard inetResult == 1 else { return ok }
-
-        var pairingHandle: OpaquePointer?
-        if let pairingError = actualPairing.withCString({ rp_pairing_file_read($0, &pairingHandle) }) {
-            idevice_error_free(pairingError)
-            return ok
-        }
-        guard let pairingHandle else { return ok }
-        defer { rp_pairing_file_free(pairingHandle) }
-
-        var tempAdapter: OpaquePointer?
-        var tempHandshake: OpaquePointer?
-        var targetIP = actualIP
-        var providerError = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                tunnel_create_rppairing(
-                    $0,
-                    socklen_t(MemoryLayout<sockaddr_in>.stride),
-                    "AutoFarm",
-                    pairingHandle,
-                    nil,
-                    nil,
-                    &tempAdapter,
-                    &tempHandshake
-                )
-            }
-        }
-
-        if providerError != nil {
-            let altIP = (targetIP == "10.7.1.1") ? "10.7.0.1" : (targetIP == "10.7.0.1" ? "10.7.1.1" : "")
-            if !altIP.isEmpty {
-                var altAddress = sockaddr_in()
-                altAddress.sin_family = sa_family_t(AF_INET)
-                altAddress.sin_port = in_port_t(49152).bigEndian
-                if altIP.withCString({ inet_pton(AF_INET, $0, &altAddress.sin_addr) }) == 1 {
-                    idevice_error_free(providerError)
-                    if let h = tempHandshake { rsd_handshake_free(h); tempHandshake = nil }
-                    if let a = tempAdapter { adapter_free(a); tempAdapter = nil }
-                    providerError = withUnsafePointer(to: &altAddress) { pointer in
-                        pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                            tunnel_create_rppairing(
-                                $0,
-                                socklen_t(MemoryLayout<sockaddr_in>.stride),
-                                "AutoFarm",
-                                pairingHandle,
-                                nil,
-                                nil,
-                                &tempAdapter,
-                                &tempHandshake
-                            )
-                        }
-                    }
-                    if providerError == nil {
-                        targetIP = altIP
-                    }
-                }
-            }
-        }
-
-        if let providerError {
-            idevice_error_free(providerError)
             if let h = tempHandshake { rsd_handshake_free(h) }
             if let a = tempAdapter { adapter_free(a) }
-            return ok
+            rp_pairing_file_free(validPairing)
+            return .failure(.tunnelCreate("\(failureIPNote): \(detail)"))
         }
+
         guard let rawAdapter = tempAdapter, let rawHandshake = tempHandshake else {
             if let h = tempHandshake { rsd_handshake_free(h) }
             if let a = tempAdapter { adapter_free(a) }
-            return ok
+            rp_pairing_file_free(validPairing)
+            return .failure(.tunnelCreate("\(resolvedIP): 無法取得 Tunnel Adapter"))
         }
 
         // remote_server_connect_rsd 無條件接管 rawAdapter 與 rawHandshake 生命週期，不可再次手動釋放
         var tempServer: OpaquePointer?
         if let remoteServerError = remote_server_connect_rsd(rawAdapter, rawHandshake, &tempServer) {
+            let detail = extractError(remoteServerError)
             idevice_error_free(remoteServerError)
-            return ok
+            rp_pairing_file_free(validPairing)
+            return .failure(.remoteServer(detail))
         }
-        guard let tempServer else {
-            return ok
+
+        guard let validServer = tempServer else {
+            rp_pairing_file_free(validPairing)
+            return .failure(.remoteServer("RemoteServer 回傳空句柄"))
         }
+
+        return .success((validServer, resolvedIP, validPairing))
+    }
+
+    private static func setLocked(
+        latitude: Double,
+        longitude: Double,
+        pairingPath: String,
+        deviceIP: String
+    ) -> Result<LocationPushOutcome, LocationEngineError> {
+        if let locationSimulation {
+            if let err = location_simulation_set(locationSimulation, latitude, longitude) {
+                idevice_error_free(err)
+                cleanup()
+            } else {
+                let ip = activeConnectedIP.isEmpty ? deviceIP : activeConnectedIP
+                return .success(LocationPushOutcome(resolvedDeviceIP: ip))
+            }
+        }
+
+        let dvtSession: (server: OpaquePointer, resolvedIP: String, pairingHandle: OpaquePointer)
+        switch openDvtSessionLocked(pairingPath: pairingPath, deviceIP: deviceIP) {
+        case .success(let value):
+            dvtSession = value
+        case .failure(let err):
+            return .failure(err)
+        }
+        defer { rp_pairing_file_free(dvtSession.pairingHandle) }
+
+        self.remoteServer = dvtSession.server
+        self.activeConnectedIP = dvtSession.resolvedIP
+
+        if let writeErr = pairingPath.withCString({ rp_pairing_file_write(dvtSession.pairingHandle, $0) }) {
+            idevice_error_free(writeErr)
+        }
+
+        if let simError = location_simulation_new(dvtSession.server, &locationSimulation) {
+            let detail = extractError(simError)
+            idevice_error_free(simError)
+            cleanup()
+            return .failure(.simulationCreate(detail))
+        }
+
+        // LocationSimulationClient borrows RemoteServerHandle; do NOT nil `remoteServer` here.
+        // `cleanup()` frees `locationSimulation` first, then `remoteServer`.
+        if let setError = location_simulation_set(locationSimulation, latitude, longitude) {
+            let detail = extractError(setError)
+            idevice_error_free(setError)
+            cleanup()
+            return .failure(.locationSet(detail))
+        }
+
+        return .success(LocationPushOutcome(resolvedDeviceIP: dvtSession.resolvedIP))
+    }
+
+    private static func clearLocked(pairingPath: String = "", deviceIP: String = "") -> Result<Void, LocationEngineError> {
+        if let sim = locationSimulation {
+            let err = location_simulation_clear(sim)
+            cleanup()
+            if let err {
+                let detail = extractError(err)
+                idevice_error_free(err)
+                return .failure(.locationClear(detail))
+            }
+            return .success(())
+        }
+
+        let actualPairing = !pairingPath.isEmpty ? pairingPath : PairingStore.shared.pairingPath
+        let actualIP = !deviceIP.isEmpty ? deviceIP : "10.7.1.1"
+        guard !actualPairing.isEmpty, FileManager.default.fileExists(atPath: actualPairing) else {
+            return .success(())
+        }
+
+        let dvtSession: (server: OpaquePointer, resolvedIP: String, pairingHandle: OpaquePointer)
+        switch openDvtSessionLocked(pairingPath: actualPairing, deviceIP: actualIP) {
+        case .success(let value):
+            dvtSession = value
+        case .failure(let err):
+            return .failure(.locationClear(err.localizedDescription))
+        }
+        defer { rp_pairing_file_free(dvtSession.pairingHandle) }
 
         var tempSim: OpaquePointer?
-        if let simError = location_simulation_new(tempServer, &tempSim) {
+        if let simError = location_simulation_new(dvtSession.server, &tempSim) {
+            let detail = extractError(simError)
             idevice_error_free(simError)
-            remote_server_free(tempServer)
-            return ok
+            remote_server_free(dvtSession.server)
+            return .failure(.locationClear(detail))
         }
 
+        var clearErrDetail: String? = nil
         if let tempSim {
-            let err = location_simulation_clear(tempSim)
-            if let err { idevice_error_free(err) }
+            if let err = location_simulation_clear(tempSim) {
+                clearErrDetail = extractError(err)
+                idevice_error_free(err)
+            }
             location_simulation_free(tempSim)
         }
-        remote_server_free(tempServer)
-        return ok
+        remote_server_free(dvtSession.server)
+
+        if let clearErrDetail {
+            return .failure(.locationClear(clearErrDetail))
+        }
+        return .success(())
     }
 }

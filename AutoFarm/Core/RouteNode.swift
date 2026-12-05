@@ -48,25 +48,53 @@ public struct RouteNode: Codable, Identifiable, Equatable {
         case first, second, lon
     }
 
+    public var isValidCoordinate: Bool {
+        lat.isFinite && lng.isFinite && (-90.0...90.0).contains(lat) && (-180.0...180.0).contains(lng)
+    }
+
+    public static func == (lhs: RouteNode, rhs: RouteNode) -> Bool {
+        lhs.lat == rhs.lat &&
+        lhs.lng == rhs.lng &&
+        lhs.waitTimeSec == rhs.waitTimeSec &&
+        lhs.isTeleport == rhs.isTeleport &&
+        lhs.label == rhs.label &&
+        lhs.flowerIndex == rhs.flowerIndex &&
+        lhs.totalFlowers == rhs.totalFlowers &&
+        lhs.lapIndex == rhs.lapIndex &&
+        lhs.totalLaps == rhs.totalLaps &&
+        lhs.fruitIndex == rhs.fruitIndex &&
+        lhs.totalFruits == rhs.totalFruits
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        var parsedLat: Double? = nil
         if let latVal = try? container.decode(Double.self, forKey: .lat) {
-            self.lat = latVal
+            parsedLat = latVal
         } else if let firstVal = try? container.decode(Double.self, forKey: .first) {
-            self.lat = firstVal
-        } else {
-            self.lat = 0.0
+            parsedLat = firstVal
         }
 
+        var parsedLng: Double? = nil
         if let lngVal = try? container.decode(Double.self, forKey: .lng) {
-            self.lng = lngVal
+            parsedLng = lngVal
         } else if let secondVal = try? container.decode(Double.self, forKey: .second) {
-            self.lng = secondVal
+            parsedLng = secondVal
         } else if let lonVal = try? container.decode(Double.self, forKey: .lon) {
-            self.lng = lonVal
-        } else {
-            self.lng = 0.0
+            parsedLng = lonVal
         }
+
+        guard let latVal = parsedLat, let lngVal = parsedLng,
+              latVal.isFinite, lngVal.isFinite,
+              (-90.0...90.0).contains(latVal), (-180.0...180.0).contains(lngVal) else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .lat,
+                in: container,
+                debugDescription: "Invalid or missing RouteNode coordinate"
+            )
+        }
+        self.lat = latVal
+        self.lng = lngVal
 
         self.waitTimeSec = (try? container.decode(Int.self, forKey: .waitTimeSec)) ?? 0
         self.isTeleport = (try? container.decode(Bool.self, forKey: .isTeleport)) ?? false

@@ -28,8 +28,8 @@ public struct RouteShareView: View {
     @State private var calculationStatus: String = ""
     @State private var calculationTask: Task<Void, Never>? = nil
 
-    // Gofile 雲端分享設定
-    @State private var gofileToken: String = UserDefaults.standard.string(forKey: "gofile_token") ?? ""
+    // Gofile 雲端分享設定 (儲存於 Keychain)
+    @State private var gofileToken: String = KeychainStore.loadOrMigrateString(account: "gofile_token", legacyUserDefaultsKey: "gofile_token")
     @State private var isUploading: Bool = false
     @State private var uploadStatusText: String = ""
     @State private var shareOutputUrlText: String? = nil
@@ -332,7 +332,12 @@ public struct RouteShareView: View {
                         TextField("例如：xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", text: $gofileToken)
                             .font(.system(size: 12, design: .monospaced))
                             .onChange(of: gofileToken) { val in
-                                UserDefaults.standard.set(val.trimmingCharacters(in: .whitespacesAndNewlines), forKey: "gofile_token")
+                                let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if trimmed.isEmpty {
+                                    KeychainStore.delete(account: "gofile_token")
+                                } else {
+                                    KeychainStore.saveString(trimmed, account: "gofile_token")
+                                }
                             }
                         Text("想產生像 gpxshare 一樣的公開下載連結？填寫將自動歸戶至您的 Gofile 帳號；若無亦可留空以訪客身份匿名上傳。Token 會自動儲存於本機。")
                             .font(.caption2)
@@ -494,6 +499,9 @@ public struct RouteShareView: View {
                 }
                 recalculateRoute()
             }
+            .onDisappear {
+                calculationTask?.cancel()
+            }
         }
     }
 
@@ -501,6 +509,8 @@ public struct RouteShareView: View {
     private func recalculateRoute() {
         let baseRaw = baseRawPoints
         guard !baseRaw.isEmpty else {
+            self.calculationTask?.cancel()
+            self.isCalculating = false
             self.currentPoints = []
             return
         }
@@ -515,6 +525,7 @@ public struct RouteShareView: View {
         let densify = enableDensify
 
         calculationTask = Task.detached(priority: .userInitiated) {
+            if Task.isCancelled { return }
             let base = reversed ? baseRaw.reversed() : baseRaw
             let processed: [RouteNode]
 
@@ -524,17 +535,22 @@ public struct RouteShareView: View {
                     minStep: 100.0,
                     maxStep: 150.0,
                     densify: densify,
-                    attemptReorder: true
+                    attemptReorder: true,
+                    shouldCancel: { Task.isCancelled }
                 ) { p, msg in
                     Task { @MainActor in
-                        self.calculationProgress = p
-                        self.calculationStatus = msg
+                        if !Task.isCancelled {
+                            self.calculationProgress = p
+                            self.calculationStatus = msg
+                        }
                     }
                 }
             } else if densify && !base.isEmpty {
                 Task { @MainActor in
-                    self.calculationProgress = 0.5
-                    self.calculationStatus = "正在套用碎步插點..."
+                    if !Task.isCancelled {
+                        self.calculationProgress = 0.5
+                        self.calculationStatus = "正在套用碎步插點..."
+                    }
                 }
                 processed = EngineMath.densifyRoute(points: base)
             } else {

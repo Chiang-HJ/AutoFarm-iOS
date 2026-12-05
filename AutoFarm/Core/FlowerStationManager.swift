@@ -4,6 +4,11 @@ import CoreLocation
 import SwiftUI
 import UserNotifications
 
+public extension Notification.Name {
+    static let stationAuthDidChange = Notification.Name("AutoFarm_StationAuthDidChange")
+    static let stationToastRequested = Notification.Name("AutoFarm_StationToastRequested")
+}
+
 // MARK: - 花田多邊形頂點坐標模型
 public struct HullPoint: Codable, Equatable {
     public var lat: Double
@@ -182,24 +187,26 @@ public struct FlowerStationPoint: Identifiable, Codable, Equatable {
         return clean.isEmpty ? String(index) : clean
     }
 
-    /// 判斷目前是否處於「大果實已生成成熟」狀態（花開首小時內）
+    /// 判斷目前是否處於「大果實已生成成熟」狀態（花開首小時內；同時支援 23h/6h/3h 與自訂時長）
     public var isFruitMature: Bool {
         guard isCounting else { return false }
         let now = Date().timeIntervalSince1970 * 1000
-        let distance = endTime - now
-        let isExpired = distance < 0
-        if isExpired { return false }
+        let remainingMs = endTime - now
+        guard remainingMs >= 0 else { return false }
 
-        let cdStr = cooldown ?? "23"
-        if cdStr == "custom" {
-            let fruitMinMs = 22.0 * 3600.0 * 1000.0
-            return distance >= fruitMinMs
+        let totalDurationMs: Double
+        if let dur = duration, dur.isFinite, dur > 0 {
+            totalDurationMs = dur
+        } else if let customHrs = customHours, customHrs.isFinite, customHrs > 0 {
+            totalDurationMs = customHrs * 3600.0 * 1000.0
+        } else if let cdStr = cooldown, let hrs = Double(cdStr), hrs.isFinite, hrs > 0 {
+            totalDurationMs = hrs * 3600.0 * 1000.0
         } else {
-            let hrs = Double(cdStr) ?? 23.0
-            let durationMs = hrs * 3600.0 * 1000.0
-            let elapsedTime = durationMs - distance
-            return elapsedTime >= 0 && elapsedTime <= 3600000.0
+            totalDurationMs = 23.0 * 3600.0 * 1000.0
         }
+
+        let elapsedMs = totalDurationMs - remainingMs
+        return elapsedMs >= 0 && elapsedMs <= 3_600_000.0
     }
 
     /// 剩餘倒數秒數
@@ -237,6 +244,7 @@ public struct ActivePlantingCard: Codable, Equatable {
     public var remark: String
     public var isCountdownStarted: Bool
     public var occupiedAt: Date
+    public var boundRouteName: String?
 
     public init(
         pointIndex: Int,
@@ -246,7 +254,8 @@ public struct ActivePlantingCard: Codable, Equatable {
         isHidden: Bool,
         remark: String,
         isCountdownStarted: Bool = false,
-        occupiedAt: Date = Date()
+        occupiedAt: Date = Date(),
+        boundRouteName: String? = nil
     ) {
         self.pointIndex = pointIndex
         self.pointName = pointName
@@ -256,6 +265,7 @@ public struct ActivePlantingCard: Codable, Equatable {
         self.remark = remark
         self.isCountdownStarted = isCountdownStarted
         self.occupiedAt = occupiedAt
+        self.boundRouteName = boundRouteName
     }
 }
 
@@ -306,6 +316,8 @@ public final class FlowerStationManager: ObservableObject {
     private var tokenExpiresAt: Date = Date.distantPast
     private var pollTimer: Timer?
     private var isTriggeringCountdown: Bool = false
+    private var lastCountdownAttemptAt: Date = .distantPast
+    private var tokenWaiters: [(String?) -> Void] = []
 
     public enum RoutePrefPurpose: String {
         case general = ""
@@ -316,15 +328,49 @@ public final class FlowerStationManager: ObservableObject {
     private let userDefaults = UserDefaults.standard
     private let kActiveCardKey = "FlowerStation_ActiveCard"
     private let kStationEmailKey = "FlowerStation_Email"
-    private let kStationPasswordKey = "FlowerStation_Password"
     private let kOfflinePointsKey = "FlowerStation_OfflinePointsCache"
+    private let kStationUidKey = "FlowerStation_Uid"
+    private let kStationTokenKey = "FlowerStation_IdToken"
+    private let kStationRefreshTokenKey = "FlowerStation_RefreshToken"
+    private let kStationExpiresKey = "FlowerStation_TokenExpires"
+    private let kStationNicknameKey = "FlowerStation_Nickname"
 
+    // 預先編譯花田連動規則正則，避免每次遍歷重建 NSRegularExpression
+    private static let parenRegex = try? NSRegularExpression(pattern: "[（\\(](.*?)[）\\)]", options: [])
+    private static let dashRegex = try? NSRegularExpression(pattern: "^([^\\d]*)(\\d+)-(\\d+)$", options: [])
+    private static let allRegex = try? NSRegularExpression(pattern: "^([^\\d]*)(\\d+)全$", options: [])
+    private static let diffRegex = try? NSRegularExpression(pattern: "^([^\\d]*)(\\d+)([A-Za-z])$", options: [.caseInsensitive])
+    private static let numRegex = try? NSRegularExpression(pattern: "^([^\\d]*)(\\d+)$", options: [])
+
+    private init() {
+        userDefaults.removeObject(forKey: "FlowerStation_Password")
+        loadStoredCredentials()
+        loadActiveCard()
+        if isStationLoggedIn {
+            loadCachedPoints()
+            startPeriodicPolling()
+        }
+    }
+
+    deinit {
+        pollTimer?.invalidate()
+    }
+
+    // MARK: - 路線偏好記憶
     public func loadCachedPoints() {
-        if let data = userDefaults.data(forKey: kOfflinePointsKey),
-           let cached = try? JSONDecoder().decode([FlowerStationPoint].self, from: data),
-           !cached.isEmpty {
+        guard let data = userDefaults.data(forKey: kOfflinePointsKey),
+              let cached = try? JSONDecoder().decode([FlowerStationPoint].self, from: data),
+              !cached.isEmpty else {
+            return
+        }
+        let assign = {
             self.allPoints = cached
             self.matureFlowers = cached.filter { $0.isFruitMature }
+        }
+        if Thread.isMainThread {
+            assign()
+        } else {
+            DispatchQueue.main.async(execute: assign)
         }
     }
 
@@ -342,62 +388,64 @@ public final class FlowerStationManager: ObservableObject {
             userDefaults.set(routeName, forKey: "Station_RoutePref_\(flowerName)")
         }
     }
-    private let kStationUidKey = "FlowerStation_Uid"
-    private let kStationTokenKey = "FlowerStation_IdToken"
-    private let kStationRefreshTokenKey = "FlowerStation_RefreshToken"
-    private let kStationExpiresKey = "FlowerStation_TokenExpires"
-    private let kStationNicknameKey = "FlowerStation_Nickname"
 
-    private init() {
-        loadStoredCredentials()
-        loadActiveCard()
-        loadCachedPoints()
-        startPeriodicPolling()
-    }
-
-    deinit {
-        pollTimer?.invalidate()
-    }
-
-    // MARK: - 憑證與持久化
+    // MARK: - 憑證與 Keychain 持久化
     private func loadStoredCredentials() {
         self.stationEmail = userDefaults.string(forKey: kStationEmailKey) ?? ""
         self.stationUid = userDefaults.string(forKey: kStationUidKey) ?? ""
-        self.idToken = userDefaults.string(forKey: kStationTokenKey) ?? ""
-        self.refreshToken = userDefaults.string(forKey: kStationRefreshTokenKey) ?? ""
+        self.idToken = KeychainStore.loadOrMigrateString(account: kStationTokenKey, legacyUserDefaultsKey: kStationTokenKey)
+        self.refreshToken = KeychainStore.loadOrMigrateString(account: kStationRefreshTokenKey, legacyUserDefaultsKey: kStationRefreshTokenKey)
         self.stationDisplayName = userDefaults.string(forKey: kStationNicknameKey) ?? ""
         let exp = userDefaults.double(forKey: kStationExpiresKey)
         if exp > 0 {
             self.tokenExpiresAt = Date(timeIntervalSince1970: exp)
         }
-        self.isStationLoggedIn = !self.idToken.isEmpty && !self.stationUid.isEmpty
+        self.isStationLoggedIn = (!self.idToken.isEmpty || !self.refreshToken.isEmpty) && !self.stationUid.isEmpty
     }
 
     private func saveCredentials(email: String, uid: String, token: String, refreshToken: String, expiresInSec: Double, nickname: String) {
-        self.stationEmail = email
-        self.stationUid = uid
-        self.idToken = token
-        self.refreshToken = refreshToken
-        self.tokenExpiresAt = Date().addingTimeInterval(expiresInSec)
-        self.stationDisplayName = nickname
-        self.isStationLoggedIn = true
+        let apply = {
+            let cleanEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.stationEmail = cleanEmail
+            self.stationUid = uid
+            self.idToken = token
+            self.refreshToken = refreshToken
+            self.tokenExpiresAt = Date().addingTimeInterval(expiresInSec)
+            self.stationDisplayName = nickname
+            self.isStationLoggedIn = true
+            self.stationAuthError = nil
 
-        userDefaults.set(email, forKey: kStationEmailKey)
-        userDefaults.set(uid, forKey: kStationUidKey)
-        userDefaults.set(token, forKey: kStationTokenKey)
-        userDefaults.set(refreshToken, forKey: kStationRefreshTokenKey)
-        userDefaults.set(self.tokenExpiresAt.timeIntervalSince1970, forKey: kStationExpiresKey)
-        userDefaults.set(nickname, forKey: kStationNicknameKey)
+            KeychainStore.saveString(token, account: self.kStationTokenKey)
+            KeychainStore.saveString(refreshToken, account: self.kStationRefreshTokenKey)
+
+            self.userDefaults.set(cleanEmail, forKey: self.kStationEmailKey)
+            self.userDefaults.set(uid, forKey: self.kStationUidKey)
+            self.userDefaults.set(self.tokenExpiresAt.timeIntervalSince1970, forKey: self.kStationExpiresKey)
+            self.userDefaults.set(nickname, forKey: self.kStationNicknameKey)
+            NotificationCenter.default.post(name: .stationAuthDidChange, object: nil)
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.sync(execute: apply)
+        }
     }
 
     public func saveActiveCard(_ card: ActivePlantingCard?) {
-        self.activeCard = card
-        if let card = card {
-            if let data = try? JSONEncoder().encode(card) {
-                userDefaults.set(data, forKey: kActiveCardKey)
+        let apply = {
+            self.activeCard = card
+            if let card = card {
+                if let data = try? JSONEncoder().encode(card) {
+                    self.userDefaults.set(data, forKey: self.kActiveCardKey)
+                }
+            } else {
+                self.userDefaults.removeObject(forKey: self.kActiveCardKey)
             }
+        }
+        if Thread.isMainThread {
+            apply()
         } else {
-            userDefaults.removeObject(forKey: kActiveCardKey)
+            DispatchQueue.main.async(execute: apply)
         }
     }
 
@@ -410,25 +458,31 @@ public final class FlowerStationManager: ObservableObject {
 
     // MARK: - Firebase 認證與登入
     public func loginToStation(email: String, pass: String, completion: @escaping (Bool, String) -> Void) {
+        let trimmedEmail = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedEmail.isEmpty, !pass.isEmpty else {
+            DispatchQueue.main.async { completion(false, "請輸入帳號與密碼") }
+            return
+        }
         guard let url = URL(string: "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=\(apiKey)") else {
-            completion(false, "網址解析錯誤")
+            DispatchQueue.main.async { completion(false, "網址解析錯誤") }
             return
         }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = 15.0
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(refererHeader, forHTTPHeaderField: "Referer")
         req.setValue(originHeader, forHTTPHeaderField: "Origin")
 
         let body: [String: Any] = [
-            "email": email.trimmingCharacters(in: .whitespacesAndNewlines),
+            "email": trimmedEmail,
             "password": pass,
             "returnSecureToken": true
         ]
 
         guard let httpBody = try? JSONSerialization.data(withJSONObject: body) else {
-            completion(false, "資料封包錯誤")
+            DispatchQueue.main.async { completion(false, "資料封包錯誤") }
             return
         }
         req.httpBody = httpBody
@@ -456,12 +510,11 @@ public final class FlowerStationManager: ObservableObject {
                     let expStr = json["expiresIn"] as? String ?? "3600"
                     let expSec = Double(expStr) ?? 3600.0
 
-                    // 抓取 RegisteredUsers 上的暱稱
                     self.fetchUserNickname(uid: uid, token: token) { nickname in
-                        let finalName = nickname.isEmpty ? (email.components(separatedBy: "@").first ?? "花友") : nickname
-                        self.saveCredentials(email: email, uid: uid, token: token, refreshToken: refToken, expiresInSec: expSec, nickname: finalName)
-                        self.fetchFlowerPoints()
+                        let finalName = nickname.isEmpty ? (trimmedEmail.components(separatedBy: "@").first ?? "花友") : nickname
+                        self.saveCredentials(email: trimmedEmail, uid: uid, token: token, refreshToken: refToken, expiresInSec: expSec, nickname: finalName)
                         DispatchQueue.main.async {
+                            self.startPeriodicPolling()
                             completion(true, "登入成功！")
                         }
                     }
@@ -478,6 +531,7 @@ public final class FlowerStationManager: ObservableObject {
             return
         }
         var req = URLRequest(url: url)
+        req.timeoutInterval = 10.0
         req.setValue(refererHeader, forHTTPHeaderField: "Referer")
         req.setValue(originHeader, forHTTPHeaderField: "Origin")
         URLSession.shared.dataTask(with: req) { data, _, _ in
@@ -490,83 +544,190 @@ public final class FlowerStationManager: ObservableObject {
     }
 
     public func logoutStation() {
-        self.stationEmail = ""
-        self.stationUid = ""
-        self.idToken = ""
-        self.refreshToken = ""
-        self.stationDisplayName = ""
-        self.isStationLoggedIn = false
-        userDefaults.removeObject(forKey: kStationEmailKey)
-        userDefaults.removeObject(forKey: kStationUidKey)
-        userDefaults.removeObject(forKey: kStationTokenKey)
-        userDefaults.removeObject(forKey: kStationRefreshTokenKey)
-        userDefaults.removeObject(forKey: kStationExpiresKey)
-        userDefaults.removeObject(forKey: kStationNicknameKey)
+        let apply = {
+            self.pollTimer?.invalidate()
+            self.pollTimer = nil
+            self.isTriggeringCountdown = false
+            self.lastCountdownAttemptAt = .distantPast
+
+            self.stationEmail = ""
+            self.stationUid = ""
+            self.idToken = ""
+            self.refreshToken = ""
+            self.tokenExpiresAt = .distantPast
+            self.stationDisplayName = ""
+            self.isStationLoggedIn = false
+            self.stationAuthError = nil
+
+            self.activeCard = nil
+            self.shouldPromptSpotRelease = false
+            self.spotToRelease = nil
+            self.allPoints = []
+            self.matureFlowers = []
+            self.lastSyncTime = nil
+
+            let waiters = self.tokenWaiters
+            self.tokenWaiters.removeAll()
+            for waiter in waiters { waiter(nil) }
+
+            KeychainStore.delete(account: self.kStationTokenKey)
+            KeychainStore.delete(account: self.kStationRefreshTokenKey)
+
+            self.userDefaults.removeObject(forKey: self.kStationEmailKey)
+            self.userDefaults.removeObject(forKey: self.kStationUidKey)
+            self.userDefaults.removeObject(forKey: self.kStationTokenKey)
+            self.userDefaults.removeObject(forKey: self.kStationRefreshTokenKey)
+            self.userDefaults.removeObject(forKey: self.kStationExpiresKey)
+            self.userDefaults.removeObject(forKey: self.kStationNicknameKey)
+            self.userDefaults.removeObject(forKey: self.kActiveCardKey)
+            self.userDefaults.removeObject(forKey: self.kOfflinePointsKey)
+
+            NotificationCenter.default.post(name: .stationAuthDidChange, object: nil)
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
     }
 
-    // MARK: - Token 自動展期 (確保請求時 Token 永不過期)
+    // MARK: - Single-Flight Token 自動展期
     public func ensureValidToken(completion: @escaping (String?) -> Void) {
-        if !idToken.isEmpty && Date().addingTimeInterval(120) < tokenExpiresAt {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.ensureValidToken(completion: completion)
+            }
+            return
+        }
+
+        guard isStationLoggedIn else {
+            completion(nil)
+            return
+        }
+
+        let now = Date()
+        if !idToken.isEmpty && now.addingTimeInterval(120) < tokenExpiresAt {
             completion(idToken)
             return
         }
+
         guard !refreshToken.isEmpty else {
-            completion(idToken.isEmpty ? nil : idToken)
+            if !idToken.isEmpty && now < tokenExpiresAt {
+                completion(idToken)
+            } else {
+                completion(nil)
+            }
+            return
+        }
+
+        tokenWaiters.append(completion)
+        guard tokenWaiters.count == 1 else {
             return
         }
 
         guard let url = URL(string: "https://securetoken.googleapis.com/v1/token?key=\(apiKey)") else {
-            completion(idToken)
+            let waiters = self.tokenWaiters
+            self.tokenWaiters.removeAll()
+            let fallback = (!idToken.isEmpty && Date() < tokenExpiresAt) ? idToken : nil
+            waiters.forEach { $0(fallback) }
             return
         }
+
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = 12.0
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue(refererHeader, forHTTPHeaderField: "Referer")
         req.setValue(originHeader, forHTTPHeaderField: "Origin")
-        let postString = "grant_type=refresh_token&refresh_token=\(refreshToken)"
-        req.httpBody = postString.data(using: .utf8)
+        let encodedRefresh = refreshToken.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? refreshToken
+        req.httpBody = "grant_type=refresh_token&refresh_token=\(encodedRefresh)".data(using: .utf8)
 
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, error in
-            guard let self = self, let data = data, error == nil,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let newToken = json["id_token"] as? String else {
-                completion(self?.idToken)
-                return
-            }
-            let newRef = json["refresh_token"] as? String ?? self.refreshToken
-            let expStr = json["expires_in"] as? String ?? "3600"
-            let expSec = Double(expStr) ?? 3600.0
-
+        URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
             DispatchQueue.main.async {
-                self.idToken = newToken
-                self.refreshToken = newRef
-                self.tokenExpiresAt = Date().addingTimeInterval(expSec)
-                self.userDefaults.set(newToken, forKey: self.kStationTokenKey)
-                self.userDefaults.set(newRef, forKey: self.kStationRefreshTokenKey)
-                self.userDefaults.set(self.tokenExpiresAt.timeIntervalSince1970, forKey: self.kStationExpiresKey)
-                completion(newToken)
+                guard let self = self else { return }
+                let waiters = self.tokenWaiters
+                self.tokenWaiters.removeAll()
+
+                guard self.isStationLoggedIn else {
+                    waiters.forEach { $0(nil) }
+                    return
+                }
+
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if let data = data, error == nil, (200...299).contains(statusCode),
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let newToken = json["id_token"] as? String {
+                    let newRef = (json["refresh_token"] as? String) ?? self.refreshToken
+                    let expStr = json["expires_in"] as? String ?? "3600"
+                    let expSec = Double(expStr) ?? 3600.0
+
+                    self.idToken = newToken
+                    self.refreshToken = newRef
+                    self.tokenExpiresAt = Date().addingTimeInterval(expSec)
+                    self.stationAuthError = nil
+
+                    KeychainStore.saveString(newToken, account: self.kStationTokenKey)
+                    KeychainStore.saveString(newRef, account: self.kStationRefreshTokenKey)
+                    self.userDefaults.set(self.tokenExpiresAt.timeIntervalSince1970, forKey: self.kStationExpiresKey)
+
+                    waiters.forEach { $0(newToken) }
+                    return
+                }
+
+                // 若確定 Refresh Token 已失效（400/401），清空過期 token 並通知登入失效
+                if statusCode == 400 || statusCode == 401 {
+                    self.idToken = ""
+                    self.refreshToken = ""
+                    self.tokenExpiresAt = .distantPast
+                    self.stationAuthError = "觀測站登入憑證已過期，請重新登入"
+                    self.isStationLoggedIn = false
+                    KeychainStore.delete(account: self.kStationTokenKey)
+                    KeychainStore.delete(account: self.kStationRefreshTokenKey)
+                    NotificationCenter.default.post(name: .stationAuthDidChange, object: nil)
+                    waiters.forEach { $0(nil) }
+                    return
+                }
+
+                // 網路暫時異常：僅在未過期時沿用現有 Token，絕不回傳已過期 Token
+                let fallback = (!self.idToken.isEmpty && Date() < self.tokenExpiresAt) ? self.idToken : nil
+                waiters.forEach { $0(fallback) }
             }
         }.resume()
     }
 
     // MARK: - 定時輪詢與花田成熟監聽
     public func startPeriodicPolling() {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.startPeriodicPolling()
+            }
+            return
+        }
         pollTimer?.invalidate()
+        pollTimer = nil
+        guard isStationLoggedIn else { return }
+
         fetchFlowerPoints()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 40.0, repeats: true) { [weak self] _ in
-            self?.fetchFlowerPoints()
+            guard let self = self, self.isStationLoggedIn else { return }
+            self.fetchFlowerPoints()
         }
     }
 
     public func fetchFlowerPoints(completion: (([FlowerStationPoint]) -> Void)? = nil) {
         ensureValidToken { [weak self] token in
             guard let self = self else { return }
-            var urlString = "\(self.databaseBaseUrl)/flowerPoints.json"
-            if let token = token, !token.isEmpty {
-                urlString += "?auth=\(token)"
+            guard self.isStationLoggedIn, let token = token, !token.isEmpty else {
+                DispatchQueue.main.async {
+                    completion?(self.allPoints)
+                }
+                return
             }
-            guard let url = URL(string: urlString) else { return }
+
+            guard let url = URL(string: "\(self.databaseBaseUrl)/flowerPoints.json?auth=\(token)") else {
+                DispatchQueue.main.async { completion?(self.allPoints) }
+                return
+            }
 
             var req = URLRequest(url: url)
             req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
@@ -574,41 +735,72 @@ public final class FlowerStationManager: ObservableObject {
 
             DispatchQueue.main.async { self.isSyncing = true }
 
-            URLSession.shared.dataTask(with: req) { data, _, error in
-                DispatchQueue.main.async { self.isSyncing = false }
-                guard let data = data, error == nil else {
-                    if self.allPoints.isEmpty {
-                        self.loadCachedPoints()
+            URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
+                guard let self = self else { return }
+                let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+
+                guard let data = data, error == nil, (200...299).contains(statusCode) else {
+                    DispatchQueue.main.async {
+                        self.isSyncing = false
+                        if statusCode == 401 || statusCode == 403 {
+                            self.stationAuthError = "觀測站權限驗證失敗 (HTTP \(statusCode))，請重新登入"
+                        }
+                        if self.allPoints.isEmpty {
+                            self.loadCachedPoints()
+                        }
+                        completion?(self.allPoints)
                     }
-                    DispatchQueue.main.async { completion?(self.allPoints) }
+                    return
+                }
+
+                guard let root = try? JSONSerialization.jsonObject(with: data) else {
+                    DispatchQueue.main.async {
+                        self.isSyncing = false
+                        completion?(self.allPoints)
+                    }
+                    return
+                }
+
+                if let errDict = root as? [String: Any], errDict["error"] is String {
+                    DispatchQueue.main.async {
+                        self.isSyncing = false
+                        self.stationAuthError = "觀測站權限驗證失敗，請重新登入"
+                        completion?(self.allPoints)
+                    }
                     return
                 }
 
                 var parsed: [FlowerStationPoint] = []
-                if let root = try? JSONSerialization.jsonObject(with: data) {
-                    if let list = root as? [Any] {
-                        for (idx, item) in list.enumerated() {
-                            if let dict = item as? [String: Any] {
-                                parsed.append(self.parsePointItem(index: idx, raw: dict))
-                            }
+                if let list = root as? [Any] {
+                    for (idx, item) in list.enumerated() {
+                        if let dict = item as? [String: Any] {
+                            parsed.append(self.parsePointItem(index: idx, raw: dict))
                         }
-                    } else if let dict = root as? [String: Any] {
-                        for (k, val) in dict {
-                            if let idx = Int(k), let pointDict = val as? [String: Any] {
-                                parsed.append(self.parsePointItem(index: idx, raw: pointDict))
-                            }
-                        }
-                        parsed.sort { $0.index < $1.index }
                     }
+                } else if let dict = root as? [String: Any] {
+                    for (k, val) in dict {
+                        if let idx = Int(k), let pointDict = val as? [String: Any] {
+                            parsed.append(self.parsePointItem(index: idx, raw: pointDict))
+                        }
+                    }
+                    parsed.sort { $0.index < $1.index }
+                } else {
+                    DispatchQueue.main.async {
+                        self.isSyncing = false
+                        completion?(self.allPoints)
+                    }
+                    return
                 }
 
                 let mature = parsed.filter { $0.isFruitMature }
 
-                if let data = try? JSONEncoder().encode(parsed) {
-                    self.userDefaults.set(data, forKey: self.kOfflinePointsKey)
+                if !parsed.isEmpty, let encoded = try? JSONEncoder().encode(parsed) {
+                    self.userDefaults.set(encoded, forKey: self.kOfflinePointsKey)
                 }
 
                 DispatchQueue.main.async {
+                    self.isSyncing = false
+                    self.stationAuthError = nil
                     let oldIndices = Set(self.matureFlowers.map { $0.index })
                     let newlyMatured = mature.filter { !oldIndices.contains($0.index) }
                     self.allPoints = parsed
@@ -648,45 +840,36 @@ public final class FlowerStationManager: ObservableObject {
         var lat: Double? = nil
         var lng: Double? = nil
 
-        if !coordsStr.isEmpty {
-            let cleaned = coordsStr
-                .replacingOccurrences(of: "VIRTUAL:", with: "", options: .caseInsensitive)
-                .replacingOccurrences(of: "[", with: "")
-                .replacingOccurrences(of: "]", with: "")
-                .replacingOccurrences(of: "(", with: "")
-                .replacingOccurrences(of: ")", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let parts = cleaned.components(separatedBy: CharacterSet(charactersIn: ",; \t\r\n")).filter { !$0.isEmpty }
-            if parts.count >= 2 {
-                if let p0 = Double(parts[0]), let p1 = Double(parts[1]), (-90.0...90.0).contains(p0) && (-180.0...180.0).contains(p1) {
-                    lat = p0
-                    lng = p1
-                }
-            }
+        if let pair = EngineMath.extractFirstCoordinatePair(from: coordsStr),
+           abs(pair.lat) > 0.001 && abs(pair.lng) > 0.001 {
+            lat = pair.lat
+            lng = pair.lng
         }
 
         var isCounting = raw["isCounting"] as? Bool ?? false
-        let endTime = raw["endTime"] as? Double ?? (raw["endTime"] as? Int64).map { Double($0) } ?? 0.0
+        let endTime = (raw["endTime"] as? NSNumber)?.doubleValue ?? 0.0
         let now = Date().timeIntervalSince1970 * 1000
         let expired = isCounting && (endTime - now <= 1000.0)
         if expired {
             isCounting = false
         }
-        let duration = raw["duration"] as? Double ?? (raw["duration"] as? Int64).map { Double($0) }
-        let cooldown = raw["cooldown"] as? String ?? (raw["cooldown"] as? Int).map { String($0) } ?? "23"
+        let duration = (raw["duration"] as? NSNumber)?.doubleValue
+        let cooldown = raw["cooldown"] as? String ?? (raw["cooldown"] as? NSNumber).map { "\($0.intValue)" } ?? "23"
         let isHidden = raw["isHidden"] as? Bool ?? false
-        let unhideTime = raw["unhideTime"] as? Double
+        let unhideTime = (raw["unhideTime"] as? NSNumber)?.doubleValue
         // 僅在倒數計時已結束時清空；未計時的前置卡位須保留佔用者與備註
         let planter = expired ? "" : (raw["planter"] as? String ?? "")
         let occupierUid = expired ? nil : (raw["occupierUid"] as? String)
         let remark = expired ? "" : (raw["remark"] as? String ?? "")
-        let customHours = raw["customHours"] as? Double
+        let customHours = (raw["customHours"] as? NSNumber)?.doubleValue
 
         var hullPoints: [HullPoint]? = nil
         if let rawHull = raw["hull"] as? [[String: Any]] {
             hullPoints = rawHull.compactMap { dict in
-                guard let hLat = (dict["lat"] as? Double) ?? (dict["latitude"] as? Double),
-                      let hLng = (dict["lng"] as? Double) ?? (dict["lon"] as? Double) ?? (dict["longitude"] as? Double) else { return nil }
+                guard let hLat = (dict["lat"] as? NSNumber)?.doubleValue ?? (dict["latitude"] as? NSNumber)?.doubleValue,
+                      let hLng = (dict["lng"] as? NSNumber)?.doubleValue ?? (dict["lon"] as? NSNumber)?.doubleValue ?? (dict["longitude"] as? NSNumber)?.doubleValue else {
+                    return nil
+                }
                 return HullPoint(lat: hLat, lng: hLng)
             }
         } else if let rawHullArr = raw["hull"] as? [[Double]] {
@@ -696,7 +879,7 @@ public final class FlowerStationManager: ObservableObject {
             }
         }
 
-        let seedlings = raw["seedlings"] as? Int
+        let seedlings = (raw["seedlings"] as? NSNumber)?.intValue
         let linkedPoints = raw["linkedPoints"] as? String
 
         return FlowerStationPoint(
@@ -737,17 +920,23 @@ public final class FlowerStationManager: ObservableObject {
             return s.hasPrefix("印") ? String(s.dropFirst()) : s
         }
 
+        var indexLookup: [String: Int] = [:]
+        var cleanLookup: [String: Int] = [:]
+        for p in allPoints {
+            let pName = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !pName.isEmpty {
+                indexLookup[pName] = indexLookup[pName] ?? p.index
+                let pClean = stripPrefix(pName)
+                cleanLookup[pClean] = cleanLookup[pClean] ?? p.index
+            }
+            indexLookup[String(p.index)] = p.index
+        }
+
         func findIndexByName(_ name: String) -> Int? {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return nil }
-            let clean = stripPrefix(trimmed)
-            for p in allPoints {
-                let pName = p.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                if pName == trimmed || stripPrefix(pName) == clean || String(p.index) == trimmed {
-                    return p.index
-                }
-            }
-            return nil
+            if let exact = indexLookup[trimmed] { return exact }
+            return cleanLookup[stripPrefix(trimmed)]
         }
 
         // 1. 直接指定的 linkedPoints
@@ -771,8 +960,8 @@ public final class FlowerStationManager: ObservableObject {
 
         // 3. 命名規則自動推導 (69A<->69+70, 印8<->印8-1/8-2, 印94全<->印94A/B/C)
         if linkedSet.isEmpty {
-            func capture(_ pattern: String, options: NSRegularExpression.Options = []) -> [String]? {
-                guard let regex = try? NSRegularExpression(pattern: pattern, options: options),
+            func capture(_ regex: NSRegularExpression?) -> [String]? {
+                guard let regex = regex,
                       let match = regex.firstMatch(in: targetName, range: NSRange(targetName.startIndex..., in: targetName)) else {
                     return nil
                 }
@@ -781,19 +970,19 @@ public final class FlowerStationManager: ObservableObject {
                 }
             }
 
-            if let f = capture("[（\\(](.*?)[）\\)]"), f.count >= 2, f[1].contains("+") {
+            if let f = capture(Self.parenRegex), f.count >= 2, f[1].contains("+") {
                 for p in f[1].split(separator: "+").map({ String($0).trimmingCharacters(in: .whitespaces) }) {
                     if let idx = findIndexByName(p), idx != targetIndex { linkedSet.insert(idx) }
                 }
-            } else if let d = capture("^([^\\d]*)(\\d+)-(\\d+)$"), d.count >= 3, let baseNum = Int(d[2]) {
+            } else if let d = capture(Self.dashRegex), d.count >= 3, let baseNum = Int(d[2]) {
                 let prefix = d[1].isEmpty ? "印" : d[1]
                 if let idx = findIndexByName("\(prefix)\(baseNum)"), idx != targetIndex { linkedSet.insert(idx) }
-            } else if let a = capture("^([^\\d]*)(\\d+)全$"), a.count >= 3, let baseNum = Int(a[2]) {
+            } else if let a = capture(Self.allRegex), a.count >= 3, let baseNum = Int(a[2]) {
                 let prefix = a[1].isEmpty ? "印" : a[1]
                 for letter in ["A", "B", "C", "D"] {
                     if let idx = findIndexByName("\(prefix)\(baseNum)\(letter)"), idx != targetIndex { linkedSet.insert(idx) }
                 }
-            } else if let df = capture("^([^\\d]*)(\\d+)([A-Za-z])$", options: .caseInsensitive), df.count >= 4, let baseNum = Int(df[2]) {
+            } else if let df = capture(Self.diffRegex), df.count >= 4, let baseNum = Int(df[2]) {
                 let prefix = df[1].isEmpty ? "印" : df[1]
                 if let candAll = findIndexByName("\(prefix)\(baseNum)全"), candAll != targetIndex {
                     linkedSet.insert(candAll)
@@ -801,7 +990,7 @@ public final class FlowerStationManager: ObservableObject {
                     if let c1 = findIndexByName("\(prefix)\(baseNum)"), c1 != targetIndex { linkedSet.insert(c1) }
                     if let c2 = findIndexByName("\(prefix)\(baseNum + 1)"), c2 != targetIndex { linkedSet.insert(c2) }
                 }
-            } else if let n = capture("^([^\\d]*)(\\d+)$"), n.count >= 3, let num = Int(n[2]) {
+            } else if let n = capture(Self.numRegex), n.count >= 3, let num = Int(n[2]) {
                 let prefix = n[1].isEmpty ? "印" : n[1]
                 if let cDiff = findIndexByName("\(prefix)\(num)A"), cDiff != targetIndex { linkedSet.insert(cDiff) }
                 if let cPrevDiff = findIndexByName("\(prefix)\(num - 1)A"), cPrevDiff != targetIndex { linkedSet.insert(cPrevDiff) }
@@ -815,7 +1004,7 @@ public final class FlowerStationManager: ObservableObject {
         return Array(linkedSet)
     }
 
-    // MARK: - 核心動作 1：前置立即卡位 (寫入 planter 並同步差分連動花田)
+    // MARK: - 核心動作 1：前置檢查並立即卡位 (寫入 planter 並同步差分連動花田)
     public func occupySpot(
         pointIndex: Int,
         pointName: String,
@@ -823,74 +1012,118 @@ public final class FlowerStationManager: ObservableObject {
         durationHours: Double,
         isHidden: Bool,
         remark: String = "",
+        boundRouteName: String? = nil,
         completion: @escaping (Bool, String) -> Void
     ) {
         ensureValidToken { [weak self] token in
             guard let self = self else { return }
             guard let token = token, !token.isEmpty else {
-                completion(false, "尚未登入花田觀測站帳號，請先登入")
+                DispatchQueue.main.async {
+                    completion(false, "尚未登入花田觀測站帳號，請先登入")
+                }
                 return
             }
-
-            let urlStr = "\(self.databaseBaseUrl)/flowerPoints.json?auth=\(token)"
-            guard let url = URL(string: urlStr) else {
-                completion(false, "點位網址無效")
-                return
-            }
-
-            var req = URLRequest(url: url)
-            req.httpMethod = "PATCH"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
 
             let effectiveUid = self.stationUid.isEmpty ? "autofarm_user" : self.stationUid
-            let linkedIndices = self.getLinkedPointIndices(for: pointIndex)
 
-            var patchData: [String: Any] = [
-                "\(pointIndex)/planter": planterNickname,
-                "\(pointIndex)/occupierUid": effectiveUid,
-                "\(pointIndex)/isCounting": false,
-                "\(pointIndex)/remark": remark
-            ]
-            for lIdx in linkedIndices {
-                patchData["\(lIdx)/planter"] = planterNickname
-                patchData["\(lIdx)/occupierUid"] = effectiveUid
-                patchData["\(lIdx)/remark"] = remark
-            }
-
-            guard let body = try? JSONSerialization.data(withJSONObject: patchData) else {
-                completion(false, "資料序列化失敗")
+            // 先執行一次即時點位檢查，避免同時搶位直接覆蓋別人的卡位或冷卻
+            guard let checkUrl = URL(string: "\(self.databaseBaseUrl)/flowerPoints/\(pointIndex).json?auth=\(token)") else {
+                DispatchQueue.main.async { completion(false, "點位網址無效") }
                 return
             }
-            req.httpBody = body
+            var checkReq = URLRequest(url: checkUrl)
+            checkReq.timeoutInterval = 8.0
+            checkReq.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
 
-            URLSession.shared.dataTask(with: req) { _, response, error in
+            URLSession.shared.dataTask(with: checkReq) { [weak self] data, response, error in
+                guard let self = self else { return }
                 if let error = error {
-                    DispatchQueue.main.async { completion(false, error.localizedDescription) }
+                    DispatchQueue.main.async { completion(false, "無法確認花田狀態：\(error.localizedDescription)") }
                     return
                 }
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 200 || status == 204 {
-                    let card = ActivePlantingCard(
-                        pointIndex: pointIndex,
-                        pointName: pointName,
-                        planterNickname: planterNickname,
-                        durationHours: durationHours,
-                        isHidden: isHidden,
-                        remark: remark,
-                        isCountdownStarted: false
-                    )
-                    DispatchQueue.main.async {
-                        self.saveActiveCard(card)
-                        self.fetchFlowerPoints()
-                        let linkNote = linkedIndices.isEmpty ? "" : " (已同步 \(linkedIndices.count) 個連動花田)"
-                        completion(true, "卡位成功！已在觀測站鎖定【\(pointName)】\(linkNote)")
+                let checkStatus = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if (200...299).contains(checkStatus),
+                   let data = data,
+                   let raw = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let latest = self.parsePointItem(index: pointIndex, raw: raw)
+                    if latest.isCounting {
+                        DispatchQueue.main.async {
+                            self.fetchFlowerPoints()
+                            completion(false, "【\(pointName)】已開始倒數冷卻中，無法卡位")
+                        }
+                        return
                     }
-                } else {
-                    DispatchQueue.main.async {
-                        completion(false, "伺服器回應異常碼: \(status)")
+                    if latest.isOccupiedPreSlot,
+                       let occupier = latest.occupierUid,
+                       !occupier.isEmpty,
+                       occupier != effectiveUid {
+                        DispatchQueue.main.async {
+                            self.fetchFlowerPoints()
+                            let holder = latest.planter.isEmpty ? "其他花友" : latest.planter
+                            completion(false, "【\(pointName)】已被 \(holder) 搶先卡位！")
+                        }
+                        return
                     }
                 }
+
+                guard let patchUrl = URL(string: "\(self.databaseBaseUrl)/flowerPoints.json?auth=\(token)") else {
+                    DispatchQueue.main.async { completion(false, "點位網址無效") }
+                    return
+                }
+
+                var req = URLRequest(url: patchUrl)
+                req.httpMethod = "PATCH"
+                req.timeoutInterval = 10.0
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
+
+                let linkedIndices = self.getLinkedPointIndices(for: pointIndex)
+                let targetIndices = [pointIndex] + linkedIndices
+
+                var patchData: [String: Any] = [:]
+                for idx in targetIndices {
+                    patchData["\(idx)/planter"] = planterNickname
+                    patchData["\(idx)/occupierUid"] = effectiveUid
+                    patchData["\(idx)/isCounting"] = false
+                    patchData["\(idx)/remark"] = remark
+                }
+
+                guard let body = try? JSONSerialization.data(withJSONObject: patchData) else {
+                    DispatchQueue.main.async { completion(false, "資料序列化失敗") }
+                    return
+                }
+                req.httpBody = body
+
+                URLSession.shared.dataTask(with: req) { [weak self] _, response, error in
+                    guard let self = self else { return }
+                    if let error = error {
+                        DispatchQueue.main.async { completion(false, error.localizedDescription) }
+                        return
+                    }
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                    if status == 200 || status == 204 {
+                        let card = ActivePlantingCard(
+                            pointIndex: pointIndex,
+                            pointName: pointName,
+                            planterNickname: planterNickname,
+                            durationHours: durationHours,
+                            isHidden: isHidden,
+                            remark: remark,
+                            isCountdownStarted: false,
+                            boundRouteName: boundRouteName
+                        )
+                        DispatchQueue.main.async {
+                            self.saveActiveCard(card)
+                            self.fetchFlowerPoints()
+                            let linkNote = linkedIndices.isEmpty ? "" : " (已同步 \(linkedIndices.count) 個連動花田)"
+                            completion(true, "卡位成功！已在觀測站鎖定【\(pointName)】\(linkNote)")
+                        }
+                    } else {
+                        DispatchQueue.main.async {
+                            completion(false, "伺服器回應異常碼: \(status)")
+                        }
+                    }
+                }.resume()
             }.resume()
         }
     }
@@ -908,7 +1141,12 @@ public final class FlowerStationManager: ObservableObject {
             completion?(false)
             return
         }
+        guard Date().timeIntervalSince(lastCountdownAttemptAt) >= 8.0 else {
+            completion?(false)
+            return
+        }
         self.isTriggeringCountdown = true
+        self.lastCountdownAttemptAt = Date()
 
         let syncedNow = Date().timeIntervalSince1970 * 1000
         let durationMs = card.durationHours * 3600.0 * 1000.0
@@ -919,13 +1157,19 @@ public final class FlowerStationManager: ObservableObject {
             let t1 = (22.0 * 60.0 + 10.0) * 60000.0
             let t2 = (5.0 * 60.0 + 10.0) * 60000.0
             let t3 = (2.0 * 60.0 + 10.0) * 60000.0
-            var targetRemaining = 0.0
+            let targetRemaining: Double
             if durationMs >= t1 { targetRemaining = t1 }
             else if durationMs >= t2 { targetRemaining = t2 }
             else if durationMs >= t3 { targetRemaining = t3 }
             else { targetRemaining = max(0.0, durationMs - 50.0 * 60000.0) }
             unhideTime = endTime - targetRemaining
         }
+
+        let cooldownValue: String
+        if card.durationHours == 23 { cooldownValue = "23" }
+        else if card.durationHours == 6 { cooldownValue = "6" }
+        else if card.durationHours == 3 { cooldownValue = "3" }
+        else { cooldownValue = "custom" }
 
         ensureValidToken { [weak self] token in
             guard let self = self, let token = token else {
@@ -943,6 +1187,7 @@ public final class FlowerStationManager: ObservableObject {
 
             var req = URLRequest(url: url)
             req.httpMethod = "PATCH"
+            req.timeoutInterval = 12.0
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
 
@@ -955,14 +1200,17 @@ public final class FlowerStationManager: ObservableObject {
                 patchData["\(idx)/isCounting"] = true
                 patchData["\(idx)/endTime"] = endTime
                 patchData["\(idx)/duration"] = durationMs
-                patchData["\(idx)/cooldown"] = "\(card.durationHours)"
+                patchData["\(idx)/cooldown"] = cooldownValue
+                if cooldownValue == "custom" {
+                    patchData["\(idx)/customHours"] = card.durationHours
+                } else {
+                    patchData["\(idx)/customHours"] = NSNull()
+                }
                 patchData["\(idx)/isHidden"] = card.isHidden
                 patchData["\(idx)/unhideTime"] = unhideTime ?? NSNull()
                 patchData["\(idx)/planter"] = card.planterNickname
                 patchData["\(idx)/occupierUid"] = effectiveUid
-                if !card.remark.isEmpty {
-                    patchData["\(idx)/remark"] = card.remark
-                }
+                patchData["\(idx)/remark"] = card.remark
             }
 
             guard let body = try? JSONSerialization.data(withJSONObject: patchData) else {
@@ -972,9 +1220,10 @@ public final class FlowerStationManager: ObservableObject {
             }
             req.httpBody = body
 
-            URLSession.shared.dataTask(with: req) { _, response, error in
+            URLSession.shared.dataTask(with: req) { [weak self] _, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 DispatchQueue.main.async {
+                    guard let self = self else { return }
                     self.isTriggeringCountdown = false
                     if error == nil && (status == 200 || status == 204) {
                         var updatedCard = card
@@ -982,9 +1231,16 @@ public final class FlowerStationManager: ObservableObject {
                         self.saveActiveCard(updatedCard)
                         self.fetchFlowerPoints()
                         let linkNote = linkedIndices.isEmpty ? "" : " (已連動 \(linkedIndices.count) 個花田)"
-                        AutoFarmSession.shared.showToast("觀測站【\(card.pointName)】已自動開始開花倒數！\(linkNote)")
+                        NotificationCenter.default.post(
+                            name: .stationToastRequested,
+                            object: "觀測站【\(card.pointName)】已自動開始開花倒數！\(linkNote)"
+                        )
                         completion?(true)
                     } else {
+                        NotificationCenter.default.post(
+                            name: .stationToastRequested,
+                            object: "觀測站倒數寫入失敗（HTTP \(status)），稍後將自動重試"
+                        )
                         completion?(false)
                     }
                 }
@@ -996,18 +1252,19 @@ public final class FlowerStationManager: ObservableObject {
     public func releaseSpot(pointIndex: Int, completion: ((Bool) -> Void)? = nil) {
         ensureValidToken { [weak self] token in
             guard let self = self, let token = token else {
-                completion?(false)
+                DispatchQueue.main.async { completion?(false) }
                 return
             }
 
             let urlStr = "\(self.databaseBaseUrl)/flowerPoints.json?auth=\(token)"
             guard let url = URL(string: urlStr) else {
-                completion?(false)
+                DispatchQueue.main.async { completion?(false) }
                 return
             }
 
             var req = URLRequest(url: url)
             req.httpMethod = "PATCH"
+            req.timeoutInterval = 10.0
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(self.refererHeader, forHTTPHeaderField: "Referer")
 
@@ -1021,20 +1278,28 @@ public final class FlowerStationManager: ObservableObject {
             }
 
             guard let body = try? JSONSerialization.data(withJSONObject: patchData) else {
-                completion?(false)
+                DispatchQueue.main.async { completion?(false) }
                 return
             }
             req.httpBody = body
 
-            URLSession.shared.dataTask(with: req) { _, response, error in
+            URLSession.shared.dataTask(with: req) { [weak self] _, response, error in
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
                 DispatchQueue.main.async {
+                    guard let self = self else { return }
                     if error == nil && (status == 200 || status == 204) {
                         self.saveActiveCard(nil)
                         self.fetchFlowerPoints()
-                        AutoFarmSession.shared.showToast("已清空觀測站卡位，釋放花田！")
+                        NotificationCenter.default.post(
+                            name: .stationToastRequested,
+                            object: "已清空觀測站卡位，釋放花田！"
+                        )
                         completion?(true)
                     } else {
+                        NotificationCenter.default.post(
+                            name: .stationToastRequested,
+                            object: "釋放觀測站卡位失敗（HTTP \(status)）"
+                        )
                         completion?(false)
                     }
                 }
@@ -1100,7 +1365,7 @@ public final class FlowerStationManager: ObservableObject {
         // 4. 第四階：空間距離比對 (250 公尺內最近花苞)
         if let target = firstPointCoord {
             var closest: FlowerStationPoint? = nil
-            var minDist = 250.0 // 門檻 250 公尺
+            var minDist = 250.0
             for pt in allPoints {
                 if let ptCoord = pt.coordinate {
                     let d = EngineMath.getDistance(lat1: target.latitude, lon1: target.longitude, lat2: ptCoord.latitude, lon2: ptCoord.longitude)
@@ -1152,7 +1417,6 @@ public final class FlowerStationManager: ObservableObject {
             }
         }
 
-        // 推薦收果實排最前面，並優先排入該用途的偏好指定路線
         let prefName = getPreferredRouteName(for: flower.name, purpose: purpose)
         matches.sort { (a, b) -> Bool in
             if let pref = prefName {
@@ -1166,6 +1430,15 @@ public final class FlowerStationManager: ObservableObject {
         }
 
         return matches
+    }
+
+    /// 先查找使用者記憶的指定路線（遍歷全部 savedRoutes，即使名稱不含花田關鍵字也能正確套用），再退回智慧匹配第一名
+    public func resolveBestRoute(for flower: FlowerStationPoint, purpose: RoutePrefPurpose) -> SavedRoute? {
+        if let prefName = getPreferredRouteName(for: flower.name, purpose: purpose),
+           let exactSaved = SavedDatabaseStore.shared.savedRoutes.first(where: { $0.name == prefName }) {
+            return exactSaved
+        }
+        return findMatchingRoutes(for: flower, purpose: purpose).first?.route
     }
 
     public func cleanNameTokens(_ str: String) -> String {

@@ -20,7 +20,7 @@ public struct FruitNoticeBannerView: View {
                         .font(.system(size: 15))
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(" 目前有 \(station.matureFlowers.count) 處花田果實成熟待收！")
+                        Text("目前有 \(station.matureFlowers.count) 處花田果實成熟待收！")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(.white)
 
@@ -80,8 +80,6 @@ public struct FruitNoticeSheet: View {
     // 多選勾選的花田 index 集合
     @State private var selectedFlowerIndices: Set<Int> = []
     @State private var isOverviewMapPresented: Bool = false
-
-    private let distancePrefKey = "AutoFarm_FruitWalkDistance"
 
     public init() {}
 
@@ -236,12 +234,14 @@ public struct FruitNoticeSheet: View {
             } else {
                 ForEach(station.matureFlowers) { flower in
                     let matches = station.findMatchingRoutes(for: flower, purpose: .harvest)
-                    let hasRoute = !matches.isEmpty
+                    let resolvedRoute = station.resolveBestRoute(for: flower, purpose: .harvest)
+                    let hasRoute = (resolvedRoute != nil)
                     let isSelected = selectedFlowerIndices.contains(flower.index)
 
                     FruitFlowerCard(
                         flower: flower,
                         matches: matches,
+                        resolvedRoute: resolvedRoute,
                         isSelected: isSelected,
                         walkDistance: walkDistance,
                         onToggleSelect: {
@@ -271,7 +271,7 @@ public struct FruitNoticeSheet: View {
                     HStack(spacing: 8) {
                         Image(systemName: "play.circle.fill")
                             .font(.system(size: 18))
-                        Text(" 啟動所選 \(selectedFlowerIndices.count) 處花田依序收果 (直徑 \(Int(walkDistance))m)")
+                        Text("啟動所選 \(selectedFlowerIndices.count) 處花田依序收果 (直徑 \(Int(walkDistance))m)")
                             .font(.system(size: 15, weight: .bold))
                     }
                     .frame(maxWidth: .infinity)
@@ -290,26 +290,24 @@ public struct FruitNoticeSheet: View {
 
     // MARK: - 資料初始化與輔助邏輯
     private func setupInitialState() {
-        let savedDist = UserDefaults.standard.double(forKey: distancePrefKey)
-        if savedDist > 0 {
-            self.walkDistance = savedDist
-        }
+        self.walkDistance = FruitDistancePreference.load()
         // 預設自動勾選所有具備路線的成熟花田
         selectAllValidFlowers()
     }
 
     private func updateDistance(_ newDist: Double) {
-        self.walkDistance = newDist
-        UserDefaults.standard.set(newDist, forKey: distancePrefKey)
+        let clamped = min(max(newDist, 20.0), 300.0)
+        self.walkDistance = clamped
+        FruitDistancePreference.save(clamped)
     }
 
     private func countFlowersWithRoutes() -> Int {
-        station.matureFlowers.filter { !station.findMatchingRoutes(for: $0, purpose: .harvest).isEmpty }.count
+        station.matureFlowers.filter { station.resolveBestRoute(for: $0, purpose: .harvest) != nil }.count
     }
 
     private func selectAllValidFlowers() {
         let validIndices = station.matureFlowers
-            .filter { !station.findMatchingRoutes(for: $0, purpose: .harvest).isEmpty }
+            .filter { station.resolveBestRoute(for: $0, purpose: .harvest) != nil }
             .map { $0.index }
         self.selectedFlowerIndices = Set(validIndices)
     }
@@ -320,15 +318,13 @@ public struct FruitNoticeSheet: View {
 
         var combinedBaseNodes: [RouteNode] = []
         for flower in selectedFlowers {
-            let matches = station.findMatchingRoutes(for: flower, purpose: .harvest)
-            let pref = station.getPreferredRouteName(for: flower.name, purpose: .harvest)
-            if let best = matches.first(where: { $0.route.name == pref }) ?? matches.first {
-                combinedBaseNodes.append(contentsOf: best.route.nodes)
+            if let best = station.resolveBestRoute(for: flower, purpose: .harvest) {
+                combinedBaseNodes.append(contentsOf: best.nodes)
             }
         }
 
         guard !combinedBaseNodes.isEmpty else {
-            session.showToast("未能從所選花田中解析出有效路線節點")
+            session.showToast("未能從所選花田中解析出有效路線節點", isError: true)
             return
         }
 
@@ -338,7 +334,6 @@ public struct FruitNoticeSheet: View {
             loops: 0,
             walkDistance: walkDistance
         )
-        session.showToast(" 已啟動【\(selectedFlowers.count) 處花田】批量依序收果！")
         dismiss()
     }
 }
@@ -347,16 +342,26 @@ public struct FruitNoticeSheet: View {
 private struct FruitFlowerCard: View {
     let flower: FlowerStationPoint
     let matches: [StationRouteMatch]
+    let resolvedRoute: SavedRoute?
     let isSelected: Bool
     let walkDistance: Double
     let onToggleSelect: () -> Void
     let onActionFinished: () -> Void
 
     @ObservedObject var session = AutoFarmSession.shared
+    @ObservedObject var db = SavedDatabaseStore.shared
     @State private var customSelectedRouteName: String = ""
 
+    private var activeRoute: SavedRoute? {
+        if !customSelectedRouteName.isEmpty,
+           let custom = db.savedRoutes.first(where: { $0.name == customSelectedRouteName }) {
+            return custom
+        }
+        return resolvedRoute
+    }
+
     private var hasRoute: Bool {
-        !matches.isEmpty
+        activeRoute != nil
     }
 
     var body: some View {
@@ -417,8 +422,54 @@ private struct FruitFlowerCard: View {
             Divider()
 
             // 路線決策或無路線警示
-            if !hasRoute {
-                // 無路線明確提醒
+            if let currentRoute = activeRoute {
+                let isHarvestRec = matches.first(where: { $0.route.id == currentRoute.id })?.isHarvestRecommended
+                    ?? (currentRoute.name.contains("收") || currentRoute.name.contains("果") || currentRoute.name.contains("80"))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("推薦收果路線：")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                        routeCorrectionMenu(label: "更正")
+                    }
+
+                    Button(action: {
+                        FlowerStationManager.shared.setPreferredRouteName(currentRoute.name, for: flower.name, purpose: .harvest)
+                        session.startFruitRoute(
+                            name: currentRoute.name,
+                            basePoints: currentRoute.nodes,
+                            loops: 0,
+                            walkDistance: walkDistance,
+                            routeId: currentRoute.id
+                        )
+                        onActionFinished()
+                    }) {
+                        HStack {
+                            Image(systemName: isHarvestRec ? "checkmark.circle.fill" : "play.circle")
+                                .foregroundColor(isHarvestRec ? .green : .blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(isHarvestRec ? "【推薦】" : "")\(currentRoute.name)")
+                                    .font(.system(size: 13, weight: isHarvestRec ? .bold : .semibold))
+                                    .foregroundColor(isHarvestRec ? .green : .primary)
+                                Text("共 \(currentRoute.nodes.count) 個航點・以 \(Int(walkDistance))m 直徑收果")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 11))
+                                .foregroundColor(.secondary)
+                        }
+                        .padding(10)
+                        .background(isHarvestRec ? Color.green.opacity(0.08) : Color(UIColor.secondarySystemBackground))
+                        .cornerRadius(8)
+                    }
+                    .buttonStyle(BorderlessButtonStyle())
+                }
+            } else {
+                // 無路線明確提醒（仍提供從全部路徑庫手動指派並永久記憶）
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
@@ -426,12 +477,16 @@ private struct FruitFlowerCard: View {
                             .font(.system(size: 14))
 
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("本地資料庫暫無此花田之路線")
+                            Text("本地資料庫暫無此花田之智慧匹配路線")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.orange)
-                            Text("請先至常用路線庫或群組下載/匯入對應路線後再行收果。")
+                            Text("請先匯入對應路線，或從右上方手動指派現有路線（將自動記憶）。")
                                 .font(.system(size: 11))
                                 .foregroundColor(.secondary)
+                        }
+                        Spacer()
+                        if !db.savedRoutes.isEmpty {
+                            routeCorrectionMenu(label: "指定路線")
                         }
                     }
 
@@ -456,96 +511,51 @@ private struct FruitFlowerCard: View {
                 .padding(8)
                 .background(Color.orange.opacity(0.08))
                 .cornerRadius(8)
-            } else {
-                // 具備匹配路線時的選擇與啟動 (只列出單一推薦路線，支援手動更正並記憶)
-                let pref = FlowerStationManager.shared.getPreferredRouteName(for: flower.name, purpose: .harvest)
-                let activeRouteName = !customSelectedRouteName.isEmpty ? customSelectedRouteName : (pref ?? (matches.first(where: { $0.isHarvestRecommended })?.route.name ?? matches.first?.route.name ?? ""))
-                let activeMatch = matches.first(where: { $0.route.name == activeRouteName }) ?? matches.first
-
-                if let currentMatch = activeMatch {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("推薦收果路線：")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundColor(.secondary)
-                            Spacer()
-                            Menu {
-                                Section(header: Text("更正使用路線 (自動記憶)")) {
-                                    ForEach(matches) { m in
-                                        Button(action: {
-                                            customSelectedRouteName = m.route.name
-                                            FlowerStationManager.shared.setPreferredRouteName(m.route.name, for: flower.name, purpose: .harvest)
-                                            session.showToast("已更正並記住【\(flower.name)】使用路線為【\(m.route.name)】")
-                                        }) {
-                                            HStack {
-                                                Text(m.route.name)
-                                                if m.isHarvestRecommended {
-                                                    Text("（推薦）")
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Divider()
-                                    ForEach(SavedDatabaseStore.shared.savedRoutes) { r in
-                                        Button(action: {
-                                            customSelectedRouteName = r.name
-                                            FlowerStationManager.shared.setPreferredRouteName(r.name, for: flower.name, purpose: .harvest)
-                                            session.showToast("已更正並記住【\(flower.name)】使用路線為【\(r.name)】")
-                                        }) {
-                                            Text(r.name)
-                                        }
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "pencil.circle.fill")
-                                    Text("更正")
-                                }
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(.orange)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.orange.opacity(0.12))
-                                .cornerRadius(5)
-                            }
-                        }
-
-                        Button(action: {
-                            FlowerStationManager.shared.setPreferredRouteName(currentMatch.route.name, for: flower.name, purpose: .harvest)
-                            session.startFruitRoute(
-                                name: currentMatch.route.name,
-                                basePoints: currentMatch.route.nodes,
-                                loops: 0,
-                                walkDistance: walkDistance
-                            )
-                            session.showToast("已啟動【\(currentMatch.route.name)】跳收果實 (直徑 \(Int(walkDistance))m)！")
-                            onActionFinished()
-                        }) {
-                            HStack {
-                                Image(systemName: currentMatch.isHarvestRecommended ? "checkmark.circle.fill" : "play.circle")
-                                    .foregroundColor(currentMatch.isHarvestRecommended ? .green : .blue)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(currentMatch.isHarvestRecommended ? "【推薦】" : "")\(currentMatch.route.name)")
-                                        .font(.system(size: 13, weight: currentMatch.isHarvestRecommended ? .bold : .semibold))
-                                        .foregroundColor(currentMatch.isHarvestRecommended ? .green : .primary)
-                                    Text("共 \(currentMatch.route.nodes.count) 個航點・以 \(Int(walkDistance))m 直徑收果")
-                                        .font(.system(size: 10))
-                                        .foregroundColor(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(.secondary)
-                            }
-                            .padding(10)
-                            .background(currentMatch.isHarvestRecommended ? Color.green.opacity(0.08) : Color(UIColor.secondarySystemBackground))
-                            .cornerRadius(8)
-                        }
-                        .buttonStyle(BorderlessButtonStyle())
-                    }
-                }
             }
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func routeCorrectionMenu(label: String) -> some View {
+        Menu {
+            Section(header: Text("更正使用路線 (自動記憶)")) {
+                ForEach(matches) { m in
+                    Button(action: {
+                        customSelectedRouteName = m.route.name
+                        FlowerStationManager.shared.setPreferredRouteName(m.route.name, for: flower.name, purpose: .harvest)
+                        session.showToast("已更正並記住【\(flower.name)】使用路線為【\(m.route.name)】")
+                    }) {
+                        HStack {
+                            Text(m.route.name)
+                            if m.isHarvestRecommended {
+                                Text("（推薦）")
+                            }
+                        }
+                    }
+                }
+                if !matches.isEmpty { Divider() }
+                ForEach(db.savedRoutes) { r in
+                    Button(action: {
+                        customSelectedRouteName = r.name
+                        FlowerStationManager.shared.setPreferredRouteName(r.name, for: flower.name, purpose: .harvest)
+                        session.showToast("已更正並記住【\(flower.name)】使用路線為【\(r.name)】")
+                    }) {
+                        Text(r.name)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "pencil.circle.fill")
+                Text(label)
+            }
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundColor(.orange)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.orange.opacity(0.12))
+            .cornerRadius(5)
+        }
     }
 }

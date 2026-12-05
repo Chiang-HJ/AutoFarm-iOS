@@ -10,7 +10,6 @@ public struct BlockedMushroomView: View {
     @Environment(\.dismiss) var dismiss
 
     @State private var selectedGroup: String = "主帳號"
-    @State private var timerTick: Int = 0
 
     // 新增/重新命名分組彈窗
     @State private var isAddGroupAlertPresented: Bool = false
@@ -29,8 +28,6 @@ public struct BlockedMushroomView: View {
     // 截圖跳轉等候回歸自動辨識狀態
     @State private var waitingForScreenshotReturn: Bool = false
     @State private var isOcrProcessing: Bool = false
-
-    private let timer = Timer.publish(every: 1.0, on: .main, in: .common).autoconnect()
 
     public init() {}
 
@@ -68,9 +65,6 @@ public struct BlockedMushroomView: View {
                 PhotoPickerView { selectedImage in
                     processSelectedScreenshot(selectedImage)
                 }
-            }
-            .onReceive(timer) { _ in
-                timerTick += 1
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
                 handleAppForegroundReturn()
@@ -145,6 +139,8 @@ public struct BlockedMushroomView: View {
             Button("確定") {
                 if manager.addGroup(name: newGroupNameInput) {
                     selectedGroup = newGroupNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    session.showToast("帳號名稱不可空白或與現有分組重複", isError: true)
                 }
             }
             Button("取消", role: .cancel) {}
@@ -154,6 +150,8 @@ public struct BlockedMushroomView: View {
             Button("確定") {
                 if manager.renameGroup(oldName: groupToRename, newName: renameGroupNameInput) {
                     selectedGroup = renameGroupNameInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    session.showToast("重新命名失敗：名稱不可空白或重複", isError: true)
                 }
             }
             Button("取消", role: .cancel) {}
@@ -283,150 +281,143 @@ public struct BlockedMushroomView: View {
         }
     }
 
-    // 單張卡菇卡片
+    // 單張卡菇卡片 (使用局部 TimelineView 每秒更新倒數，不觸發整個頁面重繪)
     private func mushroomCard(item: BlockedMushroomItem) -> some View {
-        let _ = timerTick // 觸發即時秒級更新
-        let isFinished = item.isFinished()
+        TimelineView(.periodic(from: .now, by: 1.0)) { _ in
+            let isFinished = item.isFinished()
 
-        return VStack(spacing: 8) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(item.mushroomType)
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundColor(.primary)
+            VStack(spacing: 8) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(item.mushroomType)
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(.primary)
 
-                        if isFinished {
-                            Text("已結束")
-                                .font(.system(size: 10, weight: .bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.gray.opacity(0.2))
+                            if isFinished {
+                                Text("已結束")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.gray.opacity(0.2))
+                                    .foregroundColor(.secondary)
+                                    .cornerRadius(4)
+                            } else {
+                                Text("戰鬥中")
+                                    .font(.system(size: 10, weight: .bold))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 2)
+                                    .background(Color.green.opacity(0.15))
+                                    .foregroundColor(.green)
+                                    .cornerRadius(4)
+                            }
+                        }
+
+                        if !item.landmark.isEmpty {
+                            Text(item.landmark)
+                                .font(.system(size: 12))
                                 .foregroundColor(.secondary)
-                                .cornerRadius(4)
-                        } else {
-                            Text("戰鬥中")
-                                .font(.system(size: 10, weight: .bold))
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.15))
-                                .foregroundColor(.green)
-                                .cornerRadius(4)
                         }
                     }
 
-                    if !item.landmark.isEmpty {
-                        Text(item.landmark)
-                            .font(.system(size: 12))
+                    Spacer()
+
+                    VStack(alignment: .trailing, spacing: 2) {
+                        Text(item.formatRemaining())
+                            .font(.system(size: 13, weight: .heavy, design: .monospaced))
+                            .foregroundColor(isFinished ? .secondary : .orange)
+
+                        Text("結束: \(item.formatFinishTime())")
+                            .font(.system(size: 10, design: .monospaced))
                             .foregroundColor(.secondary)
                     }
                 }
 
-                Spacer()
+                if !item.note.isEmpty {
+                    HStack {
+                        Text("備註: \(item.note)")
+                            .font(.system(size: 11))
+                            .foregroundColor(.secondary)
+                        Spacer()
+                    }
+                }
 
-                // 即時動態倒數時間
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(item.formatRemaining())
-                        .font(.system(size: 13, weight: .heavy, design: .monospaced))
-                        .foregroundColor(isFinished ? .secondary : .orange)
+                Divider()
 
-                    Text("結束: \(item.formatFinishTime())")
+                HStack(spacing: 8) {
+                    Text("\(String(format: "%.5f", item.lat)), \(String(format: "%.5f", item.lng))")
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundColor(.secondary)
-                }
-            }
 
-            if !item.note.isEmpty {
-                HStack {
-                    Text("備註: \(item.note)")
-                        .font(.system(size: 11))
-                        .foregroundColor(.secondary)
                     Spacer()
-                }
-            }
 
-            Divider()
-
-            // 功能按鈕：瞬移、加常用、複製、編輯、刪除
-            HStack(spacing: 8) {
-                Text("\(String(format: "%.5f", item.lat)), \(String(format: "%.5f", item.lng))")
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundColor(.secondary)
-
-                Spacer()
-
-                // 瞬移至該蘑菇座標
-                Button(action: {
-                    session.teleport(to: item.lat, lng: item.lng, label: item.mushroomType)
-                    session.showToast("已瞬移至【\(item.mushroomType)】")
-                }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "location.fill")
-                        Text("瞬移")
+                    Button(action: {
+                        session.teleport(to: item.lat, lng: item.lng, label: item.mushroomType)
+                    }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "location.fill")
+                            Text("瞬移")
+                        }
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.blue)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.blue.opacity(0.12))
+                        .cornerRadius(6)
                     }
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.blue)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.blue.opacity(0.12))
-                    .cornerRadius(6)
-                }
 
-                // 儲存至常用地點
-                Button(action: {
-                    let label = item.landmark.isEmpty ? item.mushroomType : "\(item.landmark) (\(item.mushroomType))"
-                    db.addLocation(name: label, latitude: item.lat, longitude: item.lng)
-                    session.showToast("已加入常用座標庫")
-                }) {
-                    Image(systemName: "bookmark")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .padding(6)
-                        .background(Color(UIColor.secondarySystemBackground))
-                        .clipShape(Circle())
-                }
+                    Button(action: {
+                        let label = item.landmark.isEmpty ? item.mushroomType : "\(item.landmark) (\(item.mushroomType))"
+                        db.addLocation(name: label, latitude: item.lat, longitude: item.lng)
+                        session.showToast("已加入常用座標庫")
+                    }) {
+                        Image(systemName: "bookmark")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .padding(6)
+                            .background(Color(UIColor.secondarySystemBackground))
+                            .clipShape(Circle())
+                    }
 
-                // 複製座標
-                Button(action: {
-                    UIPasteboard.general.string = "\(item.lat), \(item.lng)"
-                    session.showToast("已複製卡菇座標")
-                }) {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .padding(6)
-                        .background(Color(UIColor.secondarySystemBackground))
-                        .clipShape(Circle())
-                }
+                    Button(action: {
+                        UIPasteboard.general.string = "\(item.lat), \(item.lng)"
+                        session.showToast("已複製卡菇座標")
+                    }) {
+                        Image(systemName: "doc.on.doc")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .padding(6)
+                            .background(Color(UIColor.secondarySystemBackground))
+                            .clipShape(Circle())
+                    }
 
-                // 編輯
-                Button(action: {
-                    editingItem = item
-                }) {
-                    Image(systemName: "pencil")
-                        .font(.system(size: 12))
-                        .foregroundColor(.secondary)
-                        .padding(6)
-                        .background(Color(UIColor.secondarySystemBackground))
-                        .clipShape(Circle())
-                }
+                    Button(action: {
+                        editingItem = item
+                    }) {
+                        Image(systemName: "pencil")
+                            .font(.system(size: 12))
+                            .foregroundColor(.secondary)
+                            .padding(6)
+                            .background(Color(UIColor.secondarySystemBackground))
+                            .clipShape(Circle())
+                    }
 
-                // 刪除
-                Button(action: {
-                    manager.deleteItem(id: item.id)
-                }) {
-                    Image(systemName: "trash")
-                        .font(.system(size: 12))
-                        .foregroundColor(.red.opacity(0.8))
-                        .padding(6)
-                        .background(Color.red.opacity(0.1))
-                        .clipShape(Circle())
+                    Button(action: {
+                        manager.deleteItem(id: item.id)
+                    }) {
+                        Image(systemName: "trash")
+                            .font(.system(size: 12))
+                            .foregroundColor(.red.opacity(0.8))
+                            .padding(6)
+                            .background(Color.red.opacity(0.1))
+                            .clipShape(Circle())
+                    }
                 }
             }
+            .padding(12)
+            .background(Color(UIColor.secondarySystemBackground).opacity(0.75))
+            .cornerRadius(12)
         }
-        .padding(12)
-        .background(Color(UIColor.secondarySystemBackground).opacity(0.75))
-        .cornerRadius(12)
     }
 
     private var trailingClearButton: some View {
@@ -465,23 +456,27 @@ public struct BlockedMushroomView: View {
         }
     }
 
-    // MARK: - 前景回歸自動偵測最新相簿截圖
+    // MARK: - 前景回歸自動偵測最新相簿「螢幕截圖」
     private func handleAppForegroundReturn() {
         guard waitingForScreenshotReturn else { return }
         self.waitingForScreenshotReturn = false
         self.isOcrProcessing = true
 
-        PHPhotoLibrary.requestAuthorization { status in
+        PHPhotoLibrary.requestAuthorization(for: .readWrite) { status in
             guard status == .authorized || status == .limited else {
                 DispatchQueue.main.async {
                     self.isOcrProcessing = false
-                    self.session.showToast("未取得相簿權限，請手動點選相簿辨識")
+                    self.session.showToast("未取得相簿權限，請手動點選相簿辨識", isError: true)
                 }
                 return
             }
 
             let fetchOptions = PHFetchOptions()
             fetchOptions.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+            fetchOptions.predicate = NSPredicate(
+                format: "(mediaSubtype & %lu) != 0",
+                UInt(PHAssetMediaSubtype.photoScreenshot.rawValue)
+            )
             fetchOptions.fetchLimit = 1
 
             let fetchResult = PHAsset.fetchAssets(with: .image, options: fetchOptions)
@@ -492,18 +487,24 @@ public struct BlockedMushroomView: View {
                 return
             }
 
-            // 確保該相片是在過去 5 分鐘內建立的截圖
+            // 確保該螢幕截圖是在過去 5 分鐘內建立
             if let createDate = firstAsset.creationDate, Date().timeIntervalSince(createDate) < 300 {
                 let imageManager = PHImageManager.default()
                 let reqOpt = PHImageRequestOptions()
                 reqOpt.isSynchronous = false
+                reqOpt.isNetworkAccessAllowed = true
                 reqOpt.deliveryMode = .highQualityFormat
 
-                imageManager.requestImage(for: firstAsset, targetSize: CGSize(width: 1080, height: 1920), contentMode: .aspectFit, options: reqOpt) { image, _ in
+                imageManager.requestImage(for: firstAsset, targetSize: CGSize(width: 1080, height: 1920), contentMode: .aspectFit, options: reqOpt) { image, info in
+                    let isDegraded = (info?[PHImageResultIsDegradedKey] as? Bool) ?? false
+                    if isDegraded { return }
+
                     DispatchQueue.main.async {
                         self.isOcrProcessing = false
                         if let img = image {
                             self.processSelectedScreenshot(img)
+                        } else {
+                            self.session.showToast("無法讀取最新螢幕截圖，請改用「相簿辨識」選取", isError: true)
                         }
                     }
                 }
@@ -540,7 +541,11 @@ public struct BlockedMushroomView: View {
                 )
 
                 self.editingItem = newItem
-                session.showToast("已完成文字 OCR 辨識，請確認卡菇資料")
+                if result.didSucceed {
+                    session.showToast("已完成文字 OCR 辨識，請確認卡菇資料")
+                } else {
+                    session.showToast(result.errorMessage ?? "圖片未辨識出完整倒數，請手動確認", isError: true)
+                }
             }
         }
     }
@@ -556,6 +561,7 @@ public struct BlockedMushroomEditSheet: View {
     @State private var inputHours: Int = 0
     @State private var inputMinutes: Int = 0
     @State private var inputSeconds: Int = 0
+    @State private var initialTotalSec: Int64 = 0
     @State private var latString: String = ""
     @State private var lngString: String = ""
 
@@ -619,6 +625,7 @@ public struct BlockedMushroomEditSheet: View {
 
     private func setupInitialInputs() {
         let sec = item.getRemainingSeconds()
+        initialTotalSec = sec
         inputDays = Int(sec / 86400)
         inputHours = Int((sec % 86400) / 3600)
         inputMinutes = Int((sec % 3600) / 60)
@@ -628,14 +635,21 @@ public struct BlockedMushroomEditSheet: View {
     }
 
     private func saveAction() {
-        if let lat = Double(latString), let lng = Double(lngString) {
-            item.lat = lat
-            item.lng = lng
+        guard let lat = Double(latString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let lng = Double(lngString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              EngineMath.isValidCoordinate(lat: lat, lng: lng) else {
+            AutoFarmSession.shared.showToast("GPS 座標格式或範圍無效 (-90~90, -180~180)", isError: true)
+            return
         }
+        item.lat = lat
+        item.lng = lng
+
         let totalSec = Int64(inputDays) * 86400 + Int64(inputHours) * 3600 + Int64(inputMinutes) * 60 + Int64(inputSeconds)
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        item.remainingMillisAtCapture = totalSec * 1000
-        item.targetFinishTimestamp = nowMs + item.remainingMillisAtCapture
+        if totalSec != initialTotalSec {
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+            item.remainingMillisAtCapture = totalSec * 1000
+            item.targetFinishTimestamp = nowMs + item.remainingMillisAtCapture
+        }
         onSave(item)
         dismiss()
     }

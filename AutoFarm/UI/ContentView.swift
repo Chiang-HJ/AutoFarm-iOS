@@ -9,7 +9,6 @@ public struct ContentView: View {
     @ObservedObject private var station = FlowerStationManager.shared
 
     @State private var searchInput: String = ""
-    @State private var isSharePresented: Bool = false
     @State private var isSettingsPresented: Bool = false
     @State private var isDatabasePresented: Bool = false
     @State private var isFruitNoticeSheetPresented: Bool = false
@@ -201,7 +200,6 @@ public struct ContentView: View {
 
                 // 底部控制抽屜
                 ControlDrawerView(
-                    onOpenShare: { isSharePresented = true },
                     onOpenSettings: { isSettingsPresented = true }
                 )
             }
@@ -228,12 +226,12 @@ public struct ContentView: View {
                 ResumeProgressSheet(
                     progress: resume,
                     onResume: {
+                        // 不提前清除進度；若握手失敗仍保留斷點供下次接續
                         session.resumeProgress(resume)
-                        RouteProgressStore.clearAll()
                         pendingResumeProgress = nil
                     },
                     onIgnoreAndClear: {
-                        RouteProgressStore.clearAll()
+                        RouteProgressStore.clearProgress(for: resume)
                         pendingResumeProgress = nil
                     }
                 )
@@ -252,9 +250,6 @@ public struct ContentView: View {
         }
         .sheet(isPresented: $isDatabasePresented) {
             DatabaseSheet()
-        }
-        .sheet(isPresented: $isSharePresented) {
-            RouteShareView()
         }
         .sheet(isPresented: $isSettingsPresented) {
             SettingsSheet()
@@ -378,7 +373,7 @@ public struct ContentView: View {
                         // 3. 複製座標
                         Button(action: {
                             UIPasteboard.general.string = "\(String(format: "%.6f", node.lat)), \(String(format: "%.6f", node.lng))"
-                            session.toastMessage = "已複製航點座標"
+                            session.showToast("已複製航點座標")
                             selectedWaypointIndex = nil
                         }) {
                             HStack(spacing: 6) {
@@ -501,9 +496,9 @@ public struct ContentView: View {
             .background(Color(UIColor.secondarySystemBackground).opacity(0.92))
             .cornerRadius(12)
 
-            // DVT 連線指示燈
+            // DVT 連線指示燈 (綠燈=虛擬定位運行中，灰燈=待命/真實定位)
             Circle()
-                .fill(session.isSimulatingLocation ? Color.blue : Color.green)
+                .fill(session.isSimulatingLocation ? Color.green : Color.secondary.opacity(0.45))
                 .frame(width: 10, height: 10)
 
             // 座標與路徑資料庫
@@ -604,6 +599,7 @@ public struct ContentView: View {
                         // 1. 複製座標
                         Button(action: {
                             UIPasteboard.general.string = "\(String(format: "%.6f", coord.latitude)), \(String(format: "%.6f", coord.longitude))"
+                            session.showToast("已複製座標")
                             selectedSingleCoord = nil
                         }) {
                             HStack(spacing: 6) {
@@ -737,7 +733,7 @@ public struct ContentView: View {
                 withAnimation {
                     clipboard.markHandled()
                     db.addLocation(name: item.label ?? "剪貼簿座標", latitude: item.lat, longitude: item.lng)
-                    session.toastMessage = "已將座標存入常用座標庫！"
+                    session.showToast("已將座標存入常用座標庫！")
                 }
             }) {
                 Text("儲存")
@@ -776,24 +772,11 @@ public struct ContentView: View {
             selectedSingleCoord = nil
             isSavingCoordNamePrompt = false
         } else {
-            let loc = CLLocation(latitude: coord.latitude, longitude: coord.longitude)
-            CLGeocoder().reverseGeocodeLocation(loc) { placemarks, _ in
-                let autoName: String
-                if let p = placemarks?.first {
-                    let road = p.thoroughfare ?? ""
-                    let subRoad = p.subThoroughfare ?? ""
-                    let area = p.subLocality ?? p.locality ?? ""
-                    let full = "\(area)\(road)\(subRoad)"
-                    autoName = !full.isEmpty ? full : (p.name ?? "自訂座標")
-                } else {
-                    autoName = "座標 (\(String(format: "%.4f", coord.latitude)), \(String(format: "%.4f", coord.longitude)))"
-                }
-                DispatchQueue.main.async {
-                    self.db.addLocation(name: autoName, latitude: coord.latitude, longitude: coord.longitude)
-                    if andTeleport { self.session.teleport(to: coord.latitude, lng: coord.longitude, label: autoName) }
-                    self.selectedSingleCoord = nil
-                    self.isSavingCoordNamePrompt = false
-                }
+            EngineMath.reverseGeocodeDisplayName(latitude: coord.latitude, longitude: coord.longitude, fallbackPrefix: "座標") { autoName in
+                self.db.addLocation(name: autoName, latitude: coord.latitude, longitude: coord.longitude)
+                if andTeleport { self.session.teleport(to: coord.latitude, lng: coord.longitude, label: autoName) }
+                self.selectedSingleCoord = nil
+                self.isSavingCoordNamePrompt = false
             }
         }
     }
@@ -808,7 +791,7 @@ public struct ContentView: View {
             session.centerCameraOnCurrentLocation()
             searchInput = ""
         } else {
-            session.toastMessage = "未能從輸入內容中辨識出有效座標"
+            session.showToast("未能從輸入內容中辨識出有效座標", isError: true)
         }
     }
 

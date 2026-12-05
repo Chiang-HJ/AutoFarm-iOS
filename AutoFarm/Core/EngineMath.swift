@@ -53,7 +53,7 @@ public enum EngineMath {
         )
     }
 
-    /// 寶可夢短距離瞬移冷卻時間表 (秒)，上限 7 秒
+    /// 皮克敏短距離跳點冷卻時間表 (秒)，上限 7 秒
     public static func calculateCooldownSeconds(distanceMeters: Double) -> Int {
         switch distanceMeters {
         case ...20.0:
@@ -167,9 +167,80 @@ public enum EngineMath {
 
     /// 計算算術平均幾何中心點 (方案 A)
     public static func calculateAverageCenter(points: [RouteNode]) -> (lat: Double, lng: Double)? {
-        guard !points.isEmpty else { return nil }
-        let avgLat = points.map { $0.lat }.reduce(0, +) / Double(points.count)
-        let avgLng = points.map { $0.lng }.reduce(0, +) / Double(points.count)
+        let valid = points.filter { $0.isValidCoordinate }
+        guard !valid.isEmpty else { return nil }
+        let avgLat = valid.map { $0.lat }.reduce(0, +) / Double(valid.count)
+        let avgLng = valid.map { $0.lng }.reduce(0, +) / Double(valid.count)
         return (lat: avgLat, lng: avgLng)
+    }
+
+    /// 統一驗證並規範化一對經緯度數值 (拒絕超出 [-90, 90] x [-180, 180] 或 NaN/Inf)
+    public static func validateAndNormalizeCoordinates(
+        first v1: Double,
+        second v2: Double,
+        allowEastAsiaHeuristic: Bool = false
+    ) -> (lat: Double, lng: Double)? {
+        guard v1.isFinite, v2.isFinite else { return nil }
+        if allowEastAsiaHeuristic && v1 > 70.0 && v1 <= 180.0 && v2 >= -90.0 && v2 <= 50.0 {
+            return (v2, v1)
+        }
+        if (-90.0...90.0).contains(v1) && (-180.0...180.0).contains(v2) {
+            return (v1, v2)
+        }
+        if (-180.0...180.0).contains(v1) && (-90.0...90.0).contains(v2) {
+            return (v2, v1)
+        }
+        return nil
+    }
+
+    private static let coordPairRegex = try? NSRegularExpression(
+        pattern: "(-?\\d{1,3}\\.\\d+)[^0-9.-]+(-?\\d{1,3}\\.\\d+)",
+        options: []
+    )
+
+    /// 統一從文字中萃取有效經緯度（AutoFarmSession / ClipboardDetector 共用）
+    public static func extractFirstCoordinatePair(
+        from text: String,
+        allowEastAsiaHeuristic: Bool = false
+    ) -> (lat: Double, lng: Double)? {
+        guard let regex = coordPairRegex else { return nil }
+        let nsString = text as NSString
+        let matches = regex.matches(in: text, options: [], range: NSRange(location: 0, length: nsString.length))
+        for match in matches where match.numberOfRanges >= 3 {
+            let s1 = nsString.substring(with: match.range(at: 1))
+            let s2 = nsString.substring(with: match.range(at: 2))
+            if let v1 = Double(s1), let v2 = Double(s2),
+               let coords = validateAndNormalizeCoordinates(first: v1, second: v2, allowEastAsiaHeuristic: allowEastAsiaHeuristic) {
+                return coords
+            }
+        }
+        return nil
+    }
+
+    /// 共用反向地理編碼取得地標名稱 (MainMapView / ContentView / ControlDrawerView 共用)
+    public static func reverseGeocodeDisplayName(
+        latitude: Double,
+        longitude: Double,
+        fallbackPrefix: String = "自訂座標",
+        completion: @escaping (String) -> Void
+    ) {
+        let loc = CLLocation(latitude: latitude, longitude: longitude)
+        CLGeocoder().reverseGeocodeLocation(loc) { placemarks, _ in
+            var result = ""
+            if let p = placemarks?.first {
+                let parts = [p.country, p.administrativeArea, p.locality ?? p.subLocality, p.thoroughfare, p.subThoroughfare]
+                    .compactMap { $0 }
+                    .filter { !$0.isEmpty }
+                if !parts.isEmpty {
+                    result = parts.joined(separator: " ")
+                } else if let name = p.name, !name.isEmpty {
+                    result = name
+                }
+            }
+            let finalName = result.isEmpty ? String(format: "%@ (%.4f, %.4f)", fallbackPrefix, latitude, longitude) : result
+            DispatchQueue.main.async {
+                completion(finalName)
+            }
+        }
     }
 }

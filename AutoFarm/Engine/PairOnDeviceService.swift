@@ -2,9 +2,8 @@ import Foundation
 import idevice
 import UIKit
 import UserNotifications
-import CoreLocation
 
-/// Runs idevice's iOS 27+ pairable-host flow on-device.
+/// Runs idevice's on-device pairable-host flow.
 ///
 /// Advertising uses Network.framework NWListener (Bonjour). Inbound TCP is
 /// relayed to the Rust pairable-host on loopback. The 6-digit PIN is created
@@ -27,11 +26,11 @@ public final class PairOnDeviceService: ObservableObject {
     @Published public private(set) var debugPort: UInt16?
 
     private var worker: Thread?
-    private let callbackBox = PairCallbackBox()
+    private var activeAttemptId: UUID?
+    private var targetPairingStore: PairingStore = .shared
     private var backgroundTask = UIBackgroundTaskIdentifier.invalid
-    private let keepAlive = PairingKeepAlive()
-    private let audioKeepAlive = SilentAudioKeepAlive()
     private let advertiser = PairableHostAdvertiser()
+    private static let keepAliveOwner = "pairing"
 
     var isBusy: Bool {
         switch phase {
@@ -42,26 +41,26 @@ public final class PairOnDeviceService: ObservableObject {
 
     func start(pairingStore: PairingStore) {
         guard !isBusy else { return }
+        let attemptId = UUID()
+        activeAttemptId = attemptId
+        targetPairingStore = pairingStore
         phase = .advertising
         pin = nil
         debugPort = nil
-        callbackBox.owner = self
 
         requestNotificationPermission()
         beginKeepAlive()
 
-        _ = pairingStore.pairingURL
         try? FileManager.default.createDirectory(
             at: pairingStore.pairingURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
 
-        let outputPath = pairingStore.pairingURL.path
-        let box = callbackBox
+        let box = PairCallbackBox(owner: self, attemptId: attemptId)
 
         worker = Thread {
             autoreleasepool {
-                Self.runBlockingAccept(outputPath: outputPath, box: box)
+                Self.runBlockingAccept(box: box)
             }
         }
         worker?.name = "autofarm.pairable-host"
@@ -72,19 +71,26 @@ public final class PairOnDeviceService: ObservableObject {
     func acknowledgeFailure() {
         if case .failed = phase {
             teardown()
+            activeAttemptId = nil
             phase = .idle
             pin = nil
         }
     }
 
     func resetToIdle() {
+        activeAttemptId = nil
         teardown()
         phase = .idle
         pin = nil
         debugPort = nil
     }
 
+    fileprivate func isCurrentAttempt(_ attemptId: UUID) -> Bool {
+        activeAttemptId == attemptId
+    }
+
     fileprivate func handleListening(
+        attemptId: UUID,
         port: UInt16,
         serviceIdentifier: String,
         name: String,
@@ -93,6 +99,7 @@ public final class PairOnDeviceService: ObservableObject {
         ver: String,
         minVer: String
     ) {
+        guard activeAttemptId == attemptId else { return }
         debugPort = port
         advertiser.publish(
             port: port,
@@ -107,7 +114,8 @@ public final class PairOnDeviceService: ObservableObject {
         NSLog("[Locus] listening on %u, Bonjour id=%@", port, serviceIdentifier)
     }
 
-    fileprivate func handleConnected() {
+    fileprivate func handleConnected(attemptId: UUID) {
+        guard activeAttemptId == attemptId else { return }
         phase = .deviceConnected
         Self.postPlainNotification(
             title: "AutoFarm 已連線",
@@ -115,26 +123,36 @@ public final class PairOnDeviceService: ObservableObject {
         )
     }
 
-    fileprivate func handlePIN(_ value: String) {
+    fileprivate func handlePIN(_ value: String, attemptId: UUID) {
+        guard activeAttemptId == attemptId else { return }
         pin = value
         phase = .awaitingPIN(value)
         Self.postPINNotification(value)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
-    fileprivate func handleSuccess() {
+    fileprivate func handleSuccess(pairingData: Data, attemptId: UUID) {
+        guard activeAttemptId == attemptId else { return }
+        do {
+            try targetPairingStore.installPairingData(pairingData)
+        } catch {
+            handleFailure("已配對成功，但保存憑證失敗: \(error.localizedDescription)", attemptId: attemptId)
+            return
+        }
         pin = nil
+        activeAttemptId = nil
         phase = .succeeded
         teardown()
-        PairingStore.shared.refresh()
         Self.postPlainNotification(
             title: "AutoFarm 配對成功",
             body: "免電腦配對已完成，請連線 LocalDevVPN 後開始巡航。"
         )
     }
 
-    fileprivate func handleFailure(_ message: String) {
+    fileprivate func handleFailure(_ message: String, attemptId: UUID) {
+        guard activeAttemptId == attemptId else { return }
         pin = nil
+        activeAttemptId = nil
         phase = .failed(message)
         teardown()
     }
@@ -145,9 +163,8 @@ public final class PairOnDeviceService: ObservableObject {
     }
 
     private func beginKeepAlive() {
-        UIApplication.shared.isIdleTimerDisabled = true
-        keepAlive.start()
-        audioKeepAlive.start()
+        BackgroundKeepAlive.shared.start(owner: Self.keepAliveOwner, accuracy: .coarse)
+        SilentAudioKeepAlive.shared.start(owner: Self.keepAliveOwner)
         guard backgroundTask == .invalid else { return }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "autofarm.pairable-host") { [weak self] in
             self?.endKeepAlive()
@@ -155,9 +172,8 @@ public final class PairOnDeviceService: ObservableObject {
     }
 
     private func endKeepAlive() {
-        UIApplication.shared.isIdleTimerDisabled = false
-        keepAlive.stop()
-        audioKeepAlive.stop()
+        BackgroundKeepAlive.shared.stop(owner: Self.keepAliveOwner)
+        SilentAudioKeepAlive.shared.stop(owner: Self.keepAliveOwner)
         guard backgroundTask != .invalid else { return }
         UIApplication.shared.endBackgroundTask(backgroundTask)
         backgroundTask = .invalid
@@ -188,13 +204,15 @@ public final class PairOnDeviceService: ObservableObject {
         UNUserNotificationCenter.current().add(request)
     }
 
-    private static func runBlockingAccept(outputPath: String, box: PairCallbackBox) {
+    private static func runBlockingAccept(box: PairCallbackBox) {
         let name = "AutoFarm"
         let model = "Mac17,7"
+        let attemptId = box.attemptId
 
         var outFile: OpaquePointer?
         var altIRK = [UInt8](repeating: 0, count: 16)
 
+        let rawContext = Unmanaged.passUnretained(box).toOpaque()
         let err: UnsafeMutablePointer<IdeviceFfiError>? = name.withCString { namePtr in
             model.withCString { modelPtr in
                 pairable_host_accept(
@@ -202,11 +220,11 @@ public final class PairOnDeviceService: ObservableObject {
                     modelPtr,
                     0,
                     pinDisplayTrampoline,
-                    Unmanaged.passUnretained(box).toOpaque(),
+                    rawContext,
                     listeningTrampoline,
-                    Unmanaged.passUnretained(box).toOpaque(),
+                    rawContext,
                     connectedTrampoline,
-                    Unmanaged.passUnretained(box).toOpaque(),
+                    rawContext,
                     &altIRK,
                     &outFile
                 )
@@ -221,78 +239,64 @@ public final class PairOnDeviceService: ObservableObject {
                 message = "配對失敗 (\(err.pointee.code))"
             }
             idevice_error_free(err)
-            DispatchQueue.main.async { box.owner?.handleFailure(message) }
+            DispatchQueue.main.async { box.owner?.handleFailure(message, attemptId: attemptId) }
             return
         }
 
         guard let outFile else {
             DispatchQueue.main.async {
-                box.owner?.handleFailure("配對已完成，但未返回憑證文件。")
+                box.owner?.handleFailure("配對已完成，但未返回憑證文件。", attemptId: attemptId)
             }
             return
         }
 
         defer { rp_pairing_file_free(outFile) }
 
-        let parent = (outputPath as NSString).deletingLastPathComponent
-        try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("autofarm_pair_\(attemptId.uuidString).plist")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
 
-        let writeError = outputPath.withCString { path in
+        let writeError = tempURL.path.withCString { path in
             rp_pairing_file_write(outFile, path)
         }
         if let writeError {
-            let message: String
-            if let cMessage = writeError.pointee.message {
-                message = String(cString: cMessage)
-            } else {
-                message = "寫入配對文件失敗"
-            }
+            let message = writeError.pointee.message != nil ? String(cString: writeError.pointee.message) : "寫入配對文件失敗"
             idevice_error_free(writeError)
             DispatchQueue.main.async {
-                box.owner?.handleFailure("已配對成功，但保存憑證失敗: \(message)")
+                box.owner?.handleFailure("已配對成功，但寫入憑證失敗: \(message)", attemptId: attemptId)
             }
             return
         }
 
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: outputPath)
-        DispatchQueue.main.async {
-            PairingStore.shared.refresh()
-            box.owner?.handleSuccess()
+        guard let data = try? Data(contentsOf: tempURL) else {
+            DispatchQueue.main.async {
+                box.owner?.handleFailure("已配對成功，但讀取暫存憑證失敗。", attemptId: attemptId)
+            }
+            return
         }
-    }
-}
 
-private final class PairingKeepAlive: NSObject, CLLocationManagerDelegate {
-    private let manager = CLLocationManager()
-
-    override init() {
-        super.init()
-        manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
-        manager.pausesLocationUpdatesAutomatically = false
-        manager.allowsBackgroundLocationUpdates = true
-        manager.showsBackgroundLocationIndicator = true
-    }
-
-    func start() {
-        manager.requestAlwaysAuthorization()
-        manager.startUpdatingLocation()
-    }
-
-    func stop() {
-        manager.stopUpdatingLocation()
+        DispatchQueue.main.async {
+            box.owner?.handleSuccess(pairingData: data, attemptId: attemptId)
+        }
     }
 }
 
 final class PairCallbackBox: @unchecked Sendable {
     weak var owner: PairOnDeviceService?
+    let attemptId: UUID
+
+    init(owner: PairOnDeviceService, attemptId: UUID) {
+        self.owner = owner
+        self.attemptId = attemptId
+    }
 }
 
 private func pinDisplayTrampoline(pin: UnsafePointer<CChar>?, context: UnsafeMutableRawPointer?) {
     guard let pin, let context else { return }
     let value = String(cString: pin)
     let box = Unmanaged<PairCallbackBox>.fromOpaque(context).takeUnretainedValue()
-    DispatchQueue.main.async { box.owner?.handlePIN(value) }
+    let attemptId = box.attemptId
+    DispatchQueue.main.async { box.owner?.handlePIN(value, attemptId: attemptId) }
 }
 
 private func listeningTrampoline(
@@ -307,6 +311,7 @@ private func listeningTrampoline(
 ) {
     guard let context else { return }
     let box = Unmanaged<PairCallbackBox>.fromOpaque(context).takeUnretainedValue()
+    let attemptId = box.attemptId
     let values = (
         port,
         serviceIdentifier.map { String(cString: $0) } ?? "",
@@ -316,9 +321,10 @@ private func listeningTrampoline(
         ver.map { String(cString: $0) } ?? "26",
         minVer.map { String(cString: $0) } ?? "17"
     )
-    // NetService must be touched on the main thread / runloop.
+    // NetService / NWListener must be touched on main runloop.
     DispatchQueue.main.async {
         box.owner?.handleListening(
+            attemptId: attemptId,
             port: values.0,
             serviceIdentifier: values.1,
             name: values.2,
@@ -333,5 +339,6 @@ private func listeningTrampoline(
 private func connectedTrampoline(context: UnsafeMutableRawPointer?) {
     guard let context else { return }
     let box = Unmanaged<PairCallbackBox>.fromOpaque(context).takeUnretainedValue()
-    DispatchQueue.main.async { box.owner?.handleConnected() }
+    let attemptId = box.attemptId
+    DispatchQueue.main.async { box.owner?.handleConnected(attemptId: attemptId) }
 }

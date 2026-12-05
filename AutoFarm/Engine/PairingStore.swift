@@ -3,6 +3,10 @@ import UniformTypeIdentifiers
 import UIKit
 import idevice
 
+public extension Notification.Name {
+    static let pairingDidUpdate = Notification.Name("AutoFarm_PairingDidUpdate")
+}
+
 public final class PairingStore: ObservableObject {
     public static let shared = PairingStore()
 
@@ -21,6 +25,9 @@ public final class PairingStore: ObservableObject {
             if let t = UTType(filenameExtension: ext) {
                 types.append(t)
             }
+        }
+        if let locusType = UTType("com.chrismack.locus.rppairing") {
+            types.append(locusType)
         }
         if let custom = UTType("com.autofarm.rppairing") {
             types.append(custom)
@@ -57,26 +64,51 @@ public final class PairingStore: ObservableObject {
     }
 
     public func refresh() {
-        hasPairingFile = FileManager.default.fileExists(atPath: pairingURL.path)
+        let valid = Self.validatePairingFile(at: pairingURL.path)
+        updateStateOnMain(hasFile: valid, error: nil)
+    }
+
+    /// 以底層 idevice FFI 實質解析檔案是否為有效的 RPPairing 憑證
+    public static func validatePairingFile(at path: String) -> Bool {
+        guard !path.isEmpty, FileManager.default.fileExists(atPath: path) else { return false }
+        var handle: OpaquePointer?
+        if let err = path.withCString({ rp_pairing_file_read($0, &handle) }) {
+            idevice_error_free(err)
+            return false
+        }
+        guard let handle else { return false }
+        rp_pairing_file_free(handle)
+        return true
     }
 
     @discardableResult
     public func generateNewRemotePairing() -> URL? {
         var handle: OpaquePointer?
         if let err = "AutoFarm".withCString({ rp_pairing_file_generate($0, &handle) }) {
+            let msg = err.pointee.message != nil ? String(cString: err.pointee.message) : "未知錯誤"
             idevice_error_free(err)
+            updateStateOnMain(hasFile: hasPairingFile, error: msg)
             return nil
         }
         guard let handle else { return nil }
         defer { rp_pairing_file_free(handle) }
 
-        let destURL = Self.directoryURL.appendingPathComponent(Self.fileName)
-        if let writeErr = destURL.path.withCString({ rp_pairing_file_write(handle, $0) }) {
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("autofarm_gen_\(UUID().uuidString).plist")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+        if let writeErr = tempURL.path.withCString({ rp_pairing_file_write(handle, $0) }) {
+            let msg = writeErr.pointee.message != nil ? String(cString: writeErr.pointee.message) : "寫入失敗"
             idevice_error_free(writeErr)
+            updateStateOnMain(hasFile: hasPairingFile, error: msg)
             return nil
         }
-        refresh()
-        return destURL
+        guard let data = try? Data(contentsOf: tempURL) else { return nil }
+        do {
+            try installPairingData(data)
+            return pairingURL
+        } catch {
+            updateStateOnMain(hasFile: hasPairingFile, error: error.localizedDescription)
+            return nil
+        }
     }
 
     public static func availablePairings() -> [URL] {
@@ -85,23 +117,6 @@ public final class PairingStore: ObservableObject {
             return []
         }
         return files.filter { $0.pathExtension == "plist" || $0.pathExtension == "mobiledevicepairing" || $0.lastPathComponent == fileName }
-    }
-
-    public static func savePairing(from sourceURL: URL) throws -> URL {
-        let accessing = sourceURL.startAccessingSecurityScopedResource()
-        defer { if accessing { sourceURL.stopAccessingSecurityScopedResource() } }
-
-        let data = try Data(contentsOf: sourceURL)
-        let destURL = directoryURL.appendingPathComponent(sourceURL.lastPathComponent)
-        try data.write(to: destURL, options: .atomic)
-
-        // 也複製一份為預設 fileName
-        let defaultDest = directoryURL.appendingPathComponent(fileName)
-        try? FileManager.default.removeItem(at: defaultDest)
-        try? data.write(to: defaultDest, options: .atomic)
-
-        shared.refresh()
-        return destURL
     }
 
     public func importPairing(from sourceURL: URL) throws {
@@ -140,13 +155,39 @@ public final class PairingStore: ObservableObject {
         if FileManager.default.fileExists(atPath: pairingURL.path) {
             try FileManager.default.removeItem(at: pairingURL)
         }
-        hasPairingFile = false
+        updateStateOnMain(hasFile: false, error: nil)
     }
 
-    private func installPairingData(_ data: Data) throws {
-        guard looksLikePairingPlist(data) else {
+    public func installPairingData(_ data: Data) throws {
+        guard !data.isEmpty else {
+            throw PairingImportError.emptyClipboard
+        }
+
+        // 以底層 rp_pairing_file_from_bytes 嚴格驗簽，拒絕 Lockdown 舊格式、截斷 XML 或無效資料
+        var handle: OpaquePointer?
+        let parseErr: UnsafeMutablePointer<IdeviceFfiError>? = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            return rp_pairing_file_from_bytes(base, UInt(data.count), &handle)
+        }
+        if let parseErr {
+            let detail = parseErr.pointee.message != nil ? String(cString: parseErr.pointee.message) : "代碼 \(parseErr.pointee.code)"
+            idevice_error_free(parseErr)
+            if let handle { rp_pairing_file_free(handle) }
+
+            let hint: String
+            if let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
+               obj["HostCertificate"] != nil || obj["DeviceCertificate"] != nil || obj["SystemBUID"] != nil {
+                hint = "偵測到傳統 Lockdown 配對檔；請在電腦 idevice_pair 改選「Remote Pairing」模式重新產生並匯入。(\(detail))"
+            } else {
+                hint = "底層 RPPairing 格式驗證失敗：\(detail)"
+            }
+            updateStateOnMain(hasFile: Self.validatePairingFile(at: pairingURL.path), error: hint)
+            throw PairingImportError.invalidPairingFormat(hint)
+        }
+        guard let validHandle = handle else {
             throw PairingImportError.invalidContents
         }
+        rp_pairing_file_free(validHandle)
 
         let dir = Self.directoryURL
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -155,23 +196,28 @@ public final class PairingStore: ObservableObject {
         }
         try data.write(to: pairingURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pairingURL.path)
-        hasPairingFile = true
-        lastError = nil
+
+        updateStateOnMain(hasFile: true, error: nil)
+        NotificationCenter.default.post(name: .pairingDidUpdate, object: pairingURL.path)
     }
 
-    private func looksLikePairingPlist(_ data: Data) -> Bool {
-        if let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) {
-            return obj is [AnyHashable: Any] || obj is [Any]
+    private func updateStateOnMain(hasFile: Bool, error: String?) {
+        let apply = {
+            self.hasPairingFile = hasFile
+            self.lastError = error
         }
-        guard let text = String(data: data, encoding: .utf8)?
-            .trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-        return text.hasPrefix("<?xml") || text.hasPrefix("bplist") || text.contains("<plist")
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.sync(execute: apply)
+        }
     }
 }
 
 public enum PairingImportError: LocalizedError {
     case emptyClipboard
     case invalidContents
+    case invalidPairingFormat(String)
 
     public var errorDescription: String? {
         switch self {
@@ -179,6 +225,8 @@ public enum PairingImportError: LocalizedError {
             return "剪貼簿為空。請複製 RPPairing plist 內容後再試一次。"
         case .invalidContents:
             return "非有效的 RPPairing plist 憑證檔案。"
+        case .invalidPairingFormat(let detail):
+            return detail
         }
     }
 }

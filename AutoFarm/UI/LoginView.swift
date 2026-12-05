@@ -143,7 +143,7 @@ public struct LoginView: View {
     private func handleLogin() {
         hideKeyboard()
         let email = emailInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let pass = passwordInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pass = passwordInput
 
         guard !email.isEmpty else {
             errorMessage = "請輸入觀測站電子信箱帳號"

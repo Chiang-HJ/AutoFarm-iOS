@@ -381,8 +381,9 @@ public final class AutoFarmSession: ObservableObject {
 
     @objc private func handlePairingDidUpdate(_ notification: Notification) {
         DispatchQueue.main.async {
-            if let url = notification.object as? URL, PairingStore.validatePairingFile(at: url.path) {
-                self.pairingFilePath = url.path
+            let updatedPath = (notification.object as? URL)?.path ?? (notification.object as? String)
+            if let updatedPath, PairingStore.validatePairingFile(at: updatedPath) {
+                self.pairingFilePath = updatedPath
                 return
             }
             if !PairingStore.validatePairingFile(at: self.pairingFilePath) {
@@ -416,7 +417,7 @@ public final class AutoFarmSession: ObservableObject {
             self.isLoggedIn = false
             self.loggedInUsername = ""
             if stopIfLoggedOut && wasLoggedIn {
-                stopRoute(keepSavedProgress: false, customToast: nil)
+                stopRoute(keepSavedProgress: false, customToast: nil, promptSpotReleaseIfOccupied: false)
             }
         }
     }
@@ -508,7 +509,7 @@ public final class AutoFarmSession: ObservableObject {
     public func logout() {
         self.isLoggedIn = false
         self.loggedInUsername = ""
-        stopRoute(keepSavedProgress: false, customToast: nil)
+        stopRoute(keepSavedProgress: false, customToast: nil, promptSpotReleaseIfOccupied: false)
         FlowerStationManager.shared.logoutStation()
         showToast("已登出帳號")
     }
@@ -1273,8 +1274,12 @@ public final class AutoFarmSession: ObservableObject {
     }
 
     /// 停止路線 (僅停止自動行進，不解除虛擬定位，角色維持在當前座標；僅清除本路線暫存以免誤刪其他路線備份)
-    public func stopRoute(keepSavedProgress: Bool = false, customToast: String? = "已停止路線 (維持當前虛擬位置)") {
-        if let card = FlowerStationManager.shared.activeCard, !card.isCountdownStarted {
+    public func stopRoute(
+        keepSavedProgress: Bool = false,
+        customToast: String? = "已停止路線 (維持當前虛擬位置)",
+        promptSpotReleaseIfOccupied: Bool = true
+    ) {
+        if promptSpotReleaseIfOccupied, let card = FlowerStationManager.shared.activeCard, !card.isCountdownStarted {
             DispatchQueue.main.async {
                 FlowerStationManager.shared.spotToRelease = card
                 FlowerStationManager.shared.shouldPromptSpotRelease = true
@@ -1841,6 +1846,78 @@ public final class AutoFarmSession: ObservableObject {
         }
 
         runHandshakeProbe(request: req, showReadyBanner: true)
+    }
+
+    /// 設定頁專用的通道握手測試（經由 AutoFarmSession 統一單飛狀態機，確保同步 generation 與 lastPushTime）
+    public func runHandshakeTestFromSettings(completion: @escaping (Bool, String) -> Void) {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.runHandshakeTestFromSettings(completion: completion)
+            }
+            return
+        }
+
+        if isHandshakeInFlight {
+            completion(false, "通道握手正在進行中，請稍候再試。")
+            return
+        }
+
+        isHandshakeInFlight = true
+        let lat = currentLat
+        let lng = currentLng
+        let pPath = resolvedPairingPath()
+        let devIP = deviceIP
+
+        LocationEngine.setAndVerify(
+            latitude: lat,
+            longitude: lng,
+            pairingPath: pPath,
+            deviceIP: devIP
+        ) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    completion(false, "工作階段已釋放")
+                    return
+                }
+                let deferredReq = self.pendingHandshake
+                self.pendingHandshake = nil
+                self.isHandshakeInFlight = false
+
+                switch result {
+                case .success(let outcome):
+                    if !outcome.resolvedDeviceIP.isEmpty && outcome.resolvedDeviceIP != self.deviceIP {
+                        self.deviceIP = outcome.resolvedDeviceIP
+                    }
+                    let latestGen = LocationEngine.generation
+                    self.hasTestedHandshake = true
+                    self.isSimulatingLocation = true
+                    self.pushFailureCount = 0
+
+                    self.controlLock.lock()
+                    self.lastPushTime = Date().timeIntervalSinceReferenceDate
+                    self.controlLock.unlock()
+
+                    self.bumpAndSyncEngineState(
+                        lat: lat,
+                        lng: lng,
+                        simulating: true,
+                        locationGen: latestGen
+                    )
+                    self.ensureEngineRunning()
+                    completion(true, "通道握手成功 (\(self.deviceIP))！底層調試服務已就緒，可開回行動數據開始巡航。")
+                    deferredReq?.action?()
+                case .failure(let err):
+                    if case .cancelled = err {
+                        completion(false, "通道握手已中止，請再試一次。")
+                        return
+                    }
+                    self.hasTestedHandshake = false
+                    self.isSimulatingLocation = false
+                    self.bumpAndSyncEngineState(simulating: false)
+                    completion(false, "握手未成功: \(err.localizedDescription)")
+                }
+            }
+        }
     }
 
     private func runHandshakeProbe(request: PendingHandshakeRequest, showReadyBanner: Bool) {

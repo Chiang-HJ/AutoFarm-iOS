@@ -407,36 +407,10 @@ public struct SettingsSheet: View {
         isTesting = true
         testResultText = nil
 
-        let lat = session.currentLat
-        let lng = session.currentLng
-        let pPath = session.pairingFilePath.isEmpty ? (PairingStore.availablePairings().first?.path ?? PairingStore.shared.pairingPath) : session.pairingFilePath
-        let devIP = session.deviceIP
-
-        LocationEngine.setAndVerify(
-            latitude: lat,
-            longitude: lng,
-            pairingPath: pPath,
-            deviceIP: devIP
-        ) { result in
-            DispatchQueue.main.async {
-                self.isTesting = false
-                switch result {
-                case .success(let outcome):
-                    self.isSuccess = true
-                    if !outcome.resolvedDeviceIP.isEmpty && outcome.resolvedDeviceIP != session.deviceIP {
-                        session.deviceIP = outcome.resolvedDeviceIP
-                    }
-                    self.testResultText = "通道握手成功 (\(session.deviceIP))！底層調試服務已就緒，可開回行動數據開始巡航。"
-                    session.hasTestedHandshake = true
-                    session.isSimulatingLocation = true
-                    session.ensureEngineRunning()
-                case .failure(let err):
-                    self.isSuccess = false
-                    self.testResultText = "握手未成功: \(err.localizedDescription)"
-                    session.hasTestedHandshake = false
-                    session.isSimulatingLocation = false
-                }
-            }
+        session.runHandshakeTestFromSettings { success, message in
+            self.isTesting = false
+            self.isSuccess = success
+            self.testResultText = message
         }
     }
 }

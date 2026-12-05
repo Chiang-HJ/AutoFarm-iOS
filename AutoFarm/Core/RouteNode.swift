@@ -49,7 +49,7 @@ public struct RouteNode: Codable, Identifiable, Equatable {
     }
 
     public var isValidCoordinate: Bool {
-        lat.isFinite && lng.isFinite && (-90.0...90.0).contains(lat) && (-180.0...180.0).contains(lng)
+        EngineMath.isValidCoordinate(lat: lat, lng: lng)
     }
 
     public static func == (lhs: RouteNode, rhs: RouteNode) -> Bool {

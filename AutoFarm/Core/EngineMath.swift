@@ -174,6 +174,11 @@ public enum EngineMath {
         return (lat: avgLat, lng: avgLng)
     }
 
+    /// 驗證單對經緯度是否為有限數值且位於 [-90, 90] x [-180, 180]
+    public static func isValidCoordinate(lat: Double, lng: Double) -> Bool {
+        lat.isFinite && lng.isFinite && (-90.0...90.0).contains(lat) && (-180.0...180.0).contains(lng)
+    }
+
     /// 統一驗證並規範化一對經緯度數值 (拒絕超出 [-90, 90] x [-180, 180] 或 NaN/Inf)
     public static func validateAndNormalizeCoordinates(
         first v1: Double,

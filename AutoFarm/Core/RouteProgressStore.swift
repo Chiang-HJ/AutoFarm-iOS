@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 public struct RouteProgress: Codable, Identifiable {
     public var id: String { routeId?.uuidString ?? routeName }

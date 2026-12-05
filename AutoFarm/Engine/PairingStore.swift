@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import UniformTypeIdentifiers
 import UIKit
 import idevice
@@ -198,7 +199,7 @@ public final class PairingStore: ObservableObject {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: pairingURL.path)
 
         updateStateOnMain(hasFile: true, error: nil)
-        NotificationCenter.default.post(name: .pairingDidUpdate, object: pairingURL.path)
+        NotificationCenter.default.post(name: .pairingDidUpdate, object: pairingURL)
     }
 
     private func updateStateOnMain(hasFile: Bool, error: String?) {

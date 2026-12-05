@@ -386,7 +386,7 @@ public struct DatabaseSheet: View {
                                                     .background(Color.purple.opacity(0.12))
                                                     .cornerRadius(4)
                                             }
-                                            if RouteProgressStore.hasProgress(for: route.name) {
+                                            if RouteProgressStore.hasProgress(for: route.name, routeId: route.id) {
                                                 Text("有暫存")
                                                     .font(.system(size: 9, weight: .bold))
                                                     .foregroundColor(.orange)

@@ -526,7 +526,7 @@ public struct RouteShareView: View {
 
         calculationTask = Task.detached(priority: .userInitiated) {
             if Task.isCancelled { return }
-            let base = reversed ? baseRaw.reversed() : baseRaw
+            let base = reversed ? Array(baseRaw.reversed()) : baseRaw
             let processed: [RouteNode]
 
             if smartBypass && !base.isEmpty {

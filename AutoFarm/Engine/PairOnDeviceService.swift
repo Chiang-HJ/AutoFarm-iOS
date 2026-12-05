@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import idevice
 import UIKit
 import UserNotifications
@@ -213,21 +214,23 @@ public final class PairOnDeviceService: ObservableObject {
         var altIRK = [UInt8](repeating: 0, count: 16)
 
         let rawContext = Unmanaged.passUnretained(box).toOpaque()
-        let err: UnsafeMutablePointer<IdeviceFfiError>? = name.withCString { namePtr in
-            model.withCString { modelPtr in
-                pairable_host_accept(
-                    namePtr,
-                    modelPtr,
-                    0,
-                    pinDisplayTrampoline,
-                    rawContext,
-                    listeningTrampoline,
-                    rawContext,
-                    connectedTrampoline,
-                    rawContext,
-                    &altIRK,
-                    &outFile
-                )
+        let err: UnsafeMutablePointer<IdeviceFfiError>? = withExtendedLifetime(box) {
+            name.withCString { namePtr in
+                model.withCString { modelPtr in
+                    pairable_host_accept(
+                        namePtr,
+                        modelPtr,
+                        0,
+                        pinDisplayTrampoline,
+                        rawContext,
+                        listeningTrampoline,
+                        rawContext,
+                        connectedTrampoline,
+                        rawContext,
+                        &altIRK,
+                        &outFile
+                    )
+                }
             }
         }
 
